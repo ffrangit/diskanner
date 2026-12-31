@@ -1,0 +1,39 @@
+# Compiled binaries
+/diskanner
+/diskanner.exe
+/bin/
+/dist/
+/build/
+*.test
+
+# Tests and profiling
+coverage.out
+*.prof
+*.pprof
+*.trace
+
+# Temporary files
+*.tmp
+*.log
+*.swp
+/tmp/
+
+# Local environment
+.env
+.env.*
+!.env.example
+.aws/
+
+# IDEs and editors
+.idea/
+.vscode/
+
+# Local AI tooling
+.serena/
+.codex/
+.agents/
+
+# Runtime data
+/cache/
+/.cache/
+/data/
