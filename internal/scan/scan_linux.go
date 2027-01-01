@@ -19,7 +19,10 @@ const (
 	linkReservation    = 96
 )
 
-type Options struct{ IndexBudget uint64 }
+type Options struct {
+	IndexBudget uint64
+	RootKind    analysis.Kind // Unknown accepts any supported root kind.
+}
 
 type Session struct {
 	Index                 *store.Index
@@ -30,13 +33,17 @@ type walk struct {
 	*Session
 	owners    analysis.Owners
 	openChild func(int, string) (linuxfs.Node, error)
+	live      *Live
 }
 
 // Run returns a finalized session even on cancellation or a reached budget.
 // An inaccessible root path can leave the index empty. Local failures are
 // attached to entries and do not prevent scanning siblings.
 func Run(ctx context.Context, path string, opts Options) (*Session, error) {
-	s := &Session{Index: store.New(opts.IndexBudget)}
+	return run(ctx, path, &Session{Index: store.New(opts.IndexBudget)}, nil, opts.RootKind)
+}
+
+func run(ctx context.Context, path string, s *Session, live *Live, rootKind analysis.Kind) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return s, err
 	}
@@ -44,9 +51,15 @@ func Run(ctx context.Context, path string, opts Options) (*Session, error) {
 	if err != nil {
 		return s, &os.PathError{Op: "open root", Path: path, Err: err}
 	}
-	w := walk{Session: s, owners: make(analysis.Owners), openChild: linuxfs.NewBoundary(n.Metadata).Child}
+	if rootKind != analysis.Unknown && n.Kind != rootKind {
+		n.Close()
+		return s, &os.PathError{Op: "open root", Path: path, Err: errors.New("path does not match the selected scan scope")}
+	}
+	w := walk{Session: s, owners: make(analysis.Owners), openChild: linuxfs.NewBoundary(n.Metadata).Child, live: live}
 	err = w.visit(ctx, 0, path, n, 0)
+	live.begin()
 	s.Index.Finalize()
+	live.end()
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -54,46 +67,54 @@ func Run(ctx context.Context, path string, opts Options) (*Session, error) {
 }
 
 func (w *walk) visit(ctx context.Context, parent store.ID, name string, n linuxfs.Node, depth int) error {
-	id, err := w.Index.Append(parent, name, n.Kind, n.Own)
-	if err != nil {
+	id, err := w.accept(parent, name, n)
+	if n.Kind != analysis.Directory || err != nil {
 		n.Close()
 		return err
 	}
-	if n.Kind != analysis.Directory {
-		n.Close()
-		if parent != 0 && n.Links > 1 {
-			if _, ok := w.owners[n.Identity]; !ok && !w.Index.Reserve(linkReservation) {
-				// This is the first observation of the inode. The walk
-				// stops here, so no subsequent alias can be charged.
-				w.Index.MarkPartial(id)
-				return store.ErrLimit
-			}
-			if alias := w.owners.Attribute(n.Identity, id, w.Index.PathLess); alias != 0 {
-				w.Index.Uncharge(alias)
-			}
-		}
-		return nil
-	}
 	if depth >= maxOpenDirectories {
 		n.Close()
-		w.issue(id, store.DepthLimit)
+		w.report(id, store.DepthLimit)
 		return nil
 	}
 	dir, err := n.Directory()
 	n.Close()
 	if err != nil {
-		w.issue(id, classify(err))
+		w.report(id, classify(err))
 		return nil
 	}
 	defer dir.Close()
 	if err := w.read(ctx, id, dir, depth); err != nil {
+		w.live.begin()
 		w.Index.MarkPartial(id)
+		w.live.end()
 		return err
 	}
 	return nil
 }
 
+func (w *walk) accept(parent store.ID, name string, n linuxfs.Node) (store.ID, error) {
+	if w.live != nil {
+		w.live.begin()
+		defer w.live.end()
+	}
+	id, err := w.Index.Append(parent, name, n.Kind, n.Own)
+	if err != nil || n.Kind == analysis.Directory || parent == 0 || n.Links <= 1 {
+		return id, err
+	}
+	if _, ok := w.owners[n.Identity]; !ok && !w.Index.Reserve(linkReservation) {
+		// The walk stops here, so no subsequent alias can be charged.
+		w.Index.MarkPartial(id)
+		return id, store.ErrLimit
+	}
+	if alias := w.owners.Attribute(n.Identity, id, w.Index.PathLess); alias != 0 {
+		w.Index.Uncharge(alias)
+	}
+	return id, nil
+}
+
 func (w *walk) read(ctx context.Context, parent store.ID, dir *os.File, depth int) error {
+	fd := int(dir.Fd())
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -103,14 +124,11 @@ func (w *walk) read(ctx context.Context, parent store.ID, dir *os.File, depth in
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			n, err := w.openChild(int(dir.Fd()), name)
+			n, err := w.openChild(fd, name)
 			if err != nil {
-				id, addErr := w.Index.Append(parent, name, analysis.Unknown, analysis.Sizes{Missing: analysis.MissingApparent | analysis.MissingAllocated})
-				if addErr != nil {
-					return addErr
+				if err := w.placeholder(parent, name, classify(err)); err != nil {
+					return err
 				}
-				w.Index.Uncharge(id)
-				w.issue(id, classify(err))
 				continue
 			}
 			if err := w.visit(ctx, parent, name, n, depth+1); err != nil {
@@ -119,11 +137,28 @@ func (w *walk) read(ctx context.Context, parent store.ID, dir *os.File, depth in
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
-				w.issue(parent, classify(readErr))
+				w.report(parent, classify(readErr))
 			}
 			return nil
 		}
 	}
+}
+
+func (w *walk) placeholder(parent store.ID, name string, issue store.Issue) error {
+	w.live.begin()
+	defer w.live.end()
+	id, err := w.Index.AppendPlaceholder(parent, name, analysis.Sizes{Missing: analysis.MissingApparent | analysis.MissingAllocated})
+	if err != nil {
+		return err
+	}
+	w.issue(id, issue)
+	return nil
+}
+
+func (w *walk) report(id store.ID, issue store.Issue) {
+	w.live.begin()
+	defer w.live.end()
+	w.issue(id, issue)
 }
 
 func (w *walk) issue(id store.ID, i store.Issue) {

@@ -10,10 +10,10 @@ go test -race -shuffle=on ./...
 go vet ./...
 go mod verify
 govulncheck ./...
-GOTOOLCHAIN=go1.25.6 go test ./...
+GOTOOLCHAIN=go1.26.0 go test ./...
 ```
 
-The minimum toolchain check runs on Go 1.25.6, which includes the Linux directory enumeration fix. To verify the lower boundary, run `GOTOOLCHAIN=go1.25.5 go test ./...`. With that version installed or downloadable, the command must fail with `go.mod requires go >= 1.25.6` before running tests.
+The integrated minimum toolchain check runs on Go 1.26.0, which includes the Linux directory enumeration fix. The scan test still guards the lower bound of Go 1.25.6 required for correct Linux enumeration. The phase 2 terminal dependencies set the higher module minimum.
 
 The tests compare inode metadata, per-directory contributions and aggregate sizes. They cover sparse files, hard links in competing branches, contributions at the budget boundary, symlink loops and broken links, FIFO metadata, inaccessible directories, partial trees, descriptor release, directory replacement, missing metrics, overflow, index pagination and repeated finalization. Deterministic fault injection covers disappearances, stale entries, cancellation in traversal and unavailable mount identity. CLI tests exercise closed output pipes, quoted argument diagnostics and both interrupt stages in subprocesses.
 
@@ -78,3 +78,298 @@ Hard-link owner selection now compares basenames directly when entries share a p
 The corrected Million run retained all 1,001,001 entries at 95.26 index B/entry and averaged 11.07 s/scan over three timed iterations. Its process peak RSS was 174.3 MiB. Repeating the unchanged audit executable produced 10.86 s/scan, compared with 19.38 s/scan during the audit. The available measurements establish run-to-run variability and do not isolate its cause.
 
 Measurements on native Linux, Windows-backed WSL storage and cold-cache datasets remain pending. The minimum Go version and its module constraint were verified. The host did not expose a FUSE volume for an integration test of zero-inode directory entries.
+
+## Phase 2 regression check
+
+A comparison alternated four runs per binary on the same ext4 tree of 250,251 entries within WSL 2. The phase 1 summary binary and the phase 2 scanner with the existing summary command produced identical output. The respective medians were 1.88 and 1.92 s with overlapping ranges. An experimental combined binary that also linked the terminal packages had a 2.11 s median. The application uses separate commands so the summary keeps its smaller dependency graph. A final paired retest produced identical output again, with medians of 1.81 s for phase 1 and 1.83 s for the separate phase 2 summary binary.
+
+The Million workload retained all 1,001,001 entries and used 95.26 index B/entry. One run averaged 20.92 s and allocated 156,166,824 heap bytes per operation. Earlier runs on the same host exhibited large timing variation. This single result does not establish a change in scanner throughput.
+
+## Phase 2 audit corrections
+
+The interactive retest used WSL 2 on ext4, a 120×28 pseudoterminal, and two serial runs per fixture. During scanning, it timed from a key write to a populated terminal frame and checked the selected entry's displayed size against filesystem metadata. A separate flat-directory run retained size ordering and used a sparse file and an allocated file to confirm different leaders under the two metrics.
+
+| Fixture | Selection p95 | Metric switch p95 | Peak process RSS |
+| --- | ---: | ---: | ---: |
+| 1,001,001 entries in a branched tree | 10.6 ms | 10.3 ms | 137.9–141.0 MiB |
+| 1,000,001 entries in a flat directory | 9.0 ms | 10.2 ms | 277.2–297.0 MiB |
+| Flat directory with a 64 MiB logical index budget | 9.1 ms | 15.2 ms | 192.8–204.7 MiB |
+
+The 64 MiB runs retained 697,216 observations including the root. The logical index budget excludes query storage and runtime overhead.
+
+Use an existing fixture to measure the costs separately. The command below builds a fresh directory projection for each Snapshot iteration. It reports the logical index reservation, the retained query structures, and cumulative allocations per operation. MetricSwitch uses an already constructed projection.
+
+```sh
+DISKANNER_LIST_FIXTURE=/path/to/fixture GOMAXPROCS=1 go test ./internal/app \
+  -run '^$' -bench '^BenchmarkWideListing$' -benchmem -benchtime=3x
+```
+
+Set `DISKANNER_LIST_BUDGET=67108864` for the partial fixture. A fresh flat projection with one million children retained 61.1 MiB of query structures and allocated 64.9 MiB per construction in the measured run. Constructing a new large list, applying a new sort or filter, and switching an already available metric are distinct operations.
+
+## Reproducing the interactive measurements
+
+Use an interactive Linux or WSL 2 environment with a functioning PTY, procfs,
+Go 1.26.0 or newer, and Python 3.10 or newer. The tested filesystem was WSL 2
+ext4. Check free inodes with `df -i` before creating two million empty files.
+Run from the repository root. Use a short temporary path so the complete root
+fits in the terminal frame. Keep benchmarks serial and record the filesystem,
+kernel, CPU and Go version with the results.
+
+```sh
+work=$(mktemp -d /tmp/diskanner-bench.XXXXXXXX)
+python3 -m venv "$work/venv"
+"$work/venv/bin/python" -m pip install -r benchmarks/tui/requirements.txt
+"$work/venv/bin/python" -m unittest discover -s benchmarks/tui
+go build -o "$work/diskanner-tui" ./cmd/diskanner-tui
+go version
+uname -sr
+df -T "$work"
+python3 benchmarks/tui/fixtures.py create "$work"
+
+measure() {
+  label=$1
+  shift
+  "$work/venv/bin/python" benchmarks/tui/measure.py \
+    --binary "$work/diskanner-tui" --output "$work/$label.json" "$@"
+}
+for run in 1 2; do
+  measure "tree-$run" --root "$work/million"
+  measure "flat-$run" --root "$work/nested/wide"
+  measure "budget-$run" --root "$work/nested/wide" --budget 67108864
+done
+python3 benchmarks/tui/fixtures.py markers "$work"
+for run in $(seq 1 10); do
+  threshold=400000
+  if test "$run" -ge 9; then threshold=900000; fi
+  measure "nested-active-$run" --root "$work/nested" --markers "$work/markers.json" \
+    --phase active --min-active-entries "$threshold" --deep windows --window-samples 4
+  measure "nested-complete-$run" --root "$work/nested" --markers "$work/markers.json" \
+    --phase complete --deep windows --window-samples 4
+done
+```
+
+The controller decodes a 120×28 xterm PTY and measures from the key write to
+the arrival of the first frame that agrees with the fixture. For each frame,
+the expected listing applies the requested order, metric, search, and filter
+to the fixture entries. The controller compares the listing total, absolute
+selected rank, and every consecutive row in the viewport, including its IEC
+size. It checks the Inspector's selected name and exact contributions for
+both metrics against the fixture. A budget stop reserves a viewport line for
+its reason. Completed scans must report the full fixture count. For a partial
+flat scan, the fixture's fixed name length and the reference 64-bit Linux
+index accounting give the exact number of entries that fit the budget.
+
+During a scan, the displayed global count identifies an accepted prefix of
+the filesystem traversal. The controller checks that this count is within
+the fixture and budget bounds, has not gone backward, and agrees with the
+displayed logical index reservation. That reservation is rounded to IEC
+units, so it cannot distinguish every pair of neighboring revisions. The
+expected child count and visible rows come from the prefix and the requested
+query. Flat and branched runs read the relevant directory order before launch.
+Nested runs use the ext4 enumeration sidecar produced by `fixtures.py markers`
+outside the scan root. Keep fixtures unchanged during measurements. Preparing
+the reference data reads fixture metadata before the measured keys.
+
+The controller verifies the requested selection or page movement against the
+fixture. An action can use a revision between the last verified frame and the
+newly drawn frame. The controller accepts a resulting selection only when its
+exact movement was possible within those prefixes. The displayed rows and
+Inspector must still agree with the newly drawn frame's prefix.
+
+A cold open is the first visit to the child in a fresh process. In the
+completed case the child stays unopened until the scan completes. Warm
+openings follow that visit. The parent return and in-place selection and
+metric operations are separate samples. A frame that crosses completion has
+a separate status pair. A timeout has no latency value and fails the run. The
+JSON includes the samples, nearest-rank percentiles, final frame, descriptor
+and RSS samples. With ten independent cold opens per state, the nearest-rank
+p95 is the maximum observed. Four window cycles per process exercise both
+edges, adjacent page moves, crossing the retained window, and metric changes
+with a distant anchor.
+
+The seventh Page Up or Page Down in each cycle crosses the nominal
+128-rank edge window at this terminal size. During active scanning,
+new revisions can change the absolute ranks and the moment a query is
+needed.
+
+The `Index` numbers are logical reservations, and the RSS is Linux
+`VmHWM` for the TUI process. The Go microbenchmarks below report retained
+projection and cache estimates and cumulative Go allocations per operation.
+The cache estimate counts the visible projection when it is retained in the
+cache, so those two estimates should not be added. An active query and any
+scratch space can coexist with the cache. The microbenchmarks prepare one
+completed scan before timing queries against the index.
+
+```sh
+DISKANNER_LIST_FIXTURE="$work/million" GOMAXPROCS=1 go test ./internal/app \
+  -run '^$' -bench '^Benchmark(WideListing|DirectoryOpening)$' -benchmem -benchtime=3x
+DISKANNER_LIST_FIXTURE="$work/nested/wide" GOMAXPROCS=1 go test ./internal/app \
+  -run '^$' -bench '^Benchmark(WideListing|DirectoryOpening)$' -benchmem -benchtime=3x
+DISKANNER_LIST_FIXTURE="$work/nested/wide" DISKANNER_LIST_BUDGET=67108864 \
+  GOMAXPROCS=1 go test ./internal/app -run '^$' \
+  -bench '^Benchmark(WideListing|DirectoryOpening)$' -benchmem -benchtime=3x
+DISKANNER_LIST_FIXTURE="$work/nested" DISKANNER_LIST_CHILD=wide GOMAXPROCS=1 \
+  go test ./internal/app -run '^$' -bench '^BenchmarkDirectoryOpening$' -benchmem -benchtime=5x
+```
+
+The Issues window benchmark uses synthetic in-memory indexes with the same
+800 issues and 128-row tail in both sizes. It measures how allocation changes
+as the number of visited entries grows without adding retained rows.
+
+```sh
+GOMAXPROCS=1 go test ./internal/app -run '^$' -bench '^BenchmarkIssueWindow$' -benchmem -benchtime=5x
+```
+
+To compare the summary CLI with the published sequential baseline, build both
+versions with the same Go toolchain and run them serially on the same
+fixtures. The CLI output and exit status should agree, including for the
+budget-limited run. Repeat the measurements in alternating order and record
+the full range alongside the medians.
+
+```sh
+mkdir "$work/phase1"
+git archive 2613061 | tar -x -C "$work/phase1"
+go -C "$work/phase1" build -buildvcs=false -o "$work/diskanner-phase1" ./cmd/diskanner
+go build -buildvcs=false -o "$work/diskanner" ./cmd/diskanner
+for exe in diskanner-phase1 diskanner diskanner diskanner-phase1; do
+  GOMAXPROCS=1 /usr/bin/time -f '%e s, %M KiB' "$work/$exe" "$work/million" > "$work/$exe.txt"
+done
+diff -u "$work/diskanner-phase1.txt" "$work/diskanner.txt"
+for exe in diskanner-phase1 diskanner; do
+  status=0
+  GOMAXPROCS=1 "$work/$exe" -index-budget 67108864 "$work/nested/wide" \
+    > "$work/$exe.partial" 2> "$work/$exe.partial.stderr" || status=$?
+  test "$status" -eq 1 || exit 1
+done
+diff -u "$work/diskanner-phase1.partial" "$work/diskanner.partial"
+diff -u "$work/diskanner-phase1.partial.stderr" "$work/diskanner.partial.stderr"
+```
+
+Record the JSON and benchmark output outside the repository. Run the fixtures
+on the filesystem of interest, since the inode order, directory sizes and
+timings vary by filesystem. The tested warm directory path only reuses
+validated projections from navigation already measured in the same run.
+Access outside a retained window incurs another exact index pass when
+the cache cannot serve it. The benchmark charges that pass to the input
+that requested it. Finishing a scan and releasing a terminal stalled in
+the kernel still depend on the underlying OS operations.
+
+### Recheck after the second audit
+
+The first-page retest used WSL 2 ext4, Linux 6.18.58.1, an AMD Ryzen 7
+7445HS and Go 1.27.5. There were two serial runs per selection fixture. The
+ranges below are the two measured p95 values during scanning and the two
+peak RSS readings across the complete processes.
+
+| Fixture | Selection p95 | Metric p95 | Logical index | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Branched, 1,001,001 entries | 5.8–7.9 ms | 7.4–17.4 ms | 90.9 MiB | 140.3–144.6 MiB |
+| Flat, 1,000,001 entries | 9.7–11.6 ms | 13.9–16.3 ms | 91.8 MiB | 134.0–148.9 MiB |
+| Flat, budget 64 MiB, 697,216 entries | 5.5–7.6 ms | 8.3–15.4 ms | 64.0 MiB | 94.2–99.8 MiB |
+
+In the nested fixture, three first visits after at least 400,000 accepted
+entries had a p95 of 26.2 ms. An additional cold first visit with 909,054
+accepted entries took 72.2 ms. Four completed-scan cold visits had a maximum
+of 73.8 ms. The earlier audit measured a 2,035 ms active-scan p95 for
+sequential openings and 2,538 ms after completion. Those openings rebuilt the
+listing on every visit. The new warm measurements validate the current
+revision before presenting the cached projection. A warm open crossing scan
+completion took 40.6 ms in the late-scan run and was recorded separately.
+
+The flat query microbenchmark retained 58,992 bytes for the ordered prefix
+and allocated 126,848 bytes per cold query. The full snapshot retained
+64,033,848 bytes and allocated 68,060,880 bytes per operation. In the nested
+case the parent and child together used 116,975 estimated cache bytes. A
+validated cache hit for the child took 10.9 µs in the query microbenchmark
+and allocated 11,624 bytes per operation.
+
+Before exact rank windows, the completed-scan deep probes measured
+3,843 ms for End and 3,295 ms for preserving an entry whose rank fell
+outside the retained window after a metric switch. These are historical
+single observations of the full-sort path.
+
+The separate summary executables from phase 1 and the current worktree
+produced byte-identical stdout and stderr and identical exit statuses on
+the branched, flat and budget-limited fixtures. The branched timed medians
+were 6.675 s and 6.584 s. Flat timings varied from 10.694 to 21.980 s in the
+published build and 7.425 to 11.610 s in the current build across two paired
+orders. These runs do not isolate a cause for the variation. The repeated
+Depth96 comparison gave medians of 2.545 ms and 2.560 ms with overlapping
+ranges after the initial comparison showed a larger difference.
+
+### Exact rank windows
+
+On WSL 2 ext4, 20 independent nested-fixture scans produced ten cold
+openings during scanning and ten after completion. Two active cold
+openings were issued above 900,000 accepted entries. The navigation timing
+includes reading the window and drawing the verified frame.
+
+| Operation | Scanning p95 | Complete p95 |
+| --- | ---: | ---: |
+| Cold open | 27.3 ms | 42.9 ms |
+| Reopen | 19.9 ms | 19.4 ms |
+| Return to parent | 19.3 ms | 19.0 ms |
+| Home across a window | 30.6 ms | 38.2 ms |
+| End | 34.5 ms | 38.3 ms |
+| Page Up across the edge window | 30.4 ms | 38.3 ms |
+| Page Down across the edge window | 35.0 ms | 38.9 ms |
+| Metric change with the selected ID outside the window | 34.7 ms | 39.4 ms |
+
+The matrix recorded 34 End actions and 32 distant metric switches
+entirely during scanning. It recorded 40 End actions and 42 distant metric
+switches after completion. An additional late-scanning confirmation took
+27.6 ms for the cold open, 32.2 ms for End and 40.5 ms for the metric
+switch that crossed into completion.
+
+The repeated root workloads stayed within the latency target. The
+branched tree measured 6.9–8.7 ms for selection and 10.9–16.0 ms for
+metric switching at 133.3–134.0 MiB peak RSS. The flat workload measured
+10.2–11.5 ms and 13.7–17.1 ms at 138.8–141.8 MiB. The 64 MiB case
+retained 697,216 entries and measured 6.4–7.7 ms and 11.1–15.3 ms at
+96.5–100.0 MiB. Each range represents two serial runs.
+
+The branched fixture uses seven digits in each leaf name. A run with the
+previous executable against that same fixture also reported a 91.9 MiB
+logical index. The earlier 90.9 MiB figure used six-digit names. The
+accounting model charges the name bytes.
+
+The query-only nested benchmark retained 59,035 bytes for the tail and
+58,495 bytes for a centered window without prior reuse. The respective
+cumulative allocation costs were 126,928 and 91,257 B/op. The separate
+full projection measured in the previous round retained about 61 MiB.
+The full TUI process, including scanning and all nested navigation, had
+peak RSS of 134.5–150.3 MiB over the active-scan runs and 139.5–142.3 MiB
+over the completed-scan runs.
+
+### Final audit fixes
+
+On the same WSL 2 host, the synthetic Issues tail over one million files
+took 9.6 ms/op and allocated 79,880 B/op in 8 allocations. The third audit's
+equivalent run took 313.5 ms/op and allocated 96,079,976 B/op in 1,000,009
+allocations. Both retained an estimated 58,432 bytes for the projection.
+The 10,000-file retest also used 79,880 B/op in 8 allocations.
+
+With the stricter frame checks, ten cold opens per state had a p95 of
+35.9 ms during scanning and 35.3 ms after completion. End took 38.9 ms
+and 39.5 ms at p95, and changing metric with an anchor outside the
+retained window took 38.0 ms and 42.9 ms. The nested runs peaked at
+136.2–146.8 MiB RSS during active runs and 140.9–144.5 MiB after
+completion. The query microbenchmark still estimated 117,021 bytes
+retained for the parent and child projections in the cache.
+
+Two runs for each root fixture stayed below 100 ms p95 for both selection
+and metric changes within the same scan state. A single metric change on
+the branched fixture crossed from Scanning to Complete and took 239.5 ms.
+That sample belongs to the separate completion-transition group.
+
+### Independent frame validation recheck
+
+The closing recheck used WSL 2 ext4 and Go 1.27.5. Two runs of each root
+workload and four nested runs verified 2,680 samples without a timeout. The
+active cold openings started at 402,576 and 906,304 accepted entries. The
+late run verified a Page Up that crossed into completion, and two root
+selection samples crossed into completion. The highest per-run p95 for an
+unchanged scan state was 83.1 ms. Peak process RSS was 96.1–151.8 MiB.
+
+`govulncheck ./...` could not fetch its database because the environment
+could not resolve `vuln.go.dev`. Vulnerability verification remains pending.

@@ -1,6 +1,8 @@
 # Compiled binaries
 /diskanner
 /diskanner.exe
+/diskanner-tui
+/diskanner-tui.exe
 /bin/
 /dist/
 /build/
@@ -17,6 +19,7 @@ coverage.out
 *.log
 *.swp
 /tmp/
+/benchmarks/tui/__pycache__/
 
 # Local environment
 .env

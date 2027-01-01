@@ -49,7 +49,17 @@ type Index struct {
 	chunks           []*[chunkSize]Entry
 	length           ID
 	budget, reserved uint64
+	liveEdits        uint64
 	finalized        bool
+	live             bool
+}
+
+// NewLive maintains provisional rollups while a scan is in progress. The
+// caller serializes mutations with reads and finalizes before handing it off.
+func NewLive(budget uint64) *Index {
+	s := New(budget)
+	s.live = true
+	return s
 }
 
 func New(budget uint64) *Index {
@@ -61,6 +71,11 @@ func New(budget uint64) *Index {
 
 func (s *Index) Len() int              { return int(s.length) }
 func (s *Index) ReservedBytes() uint64 { return s.reserved }
+func (s *Index) Budget() uint64        { return s.budget }
+
+// LiveEdits changes when an existing leaf's observation can change.
+// Directory rollups may also change on append.
+func (s *Index) LiveEdits() uint64 { return s.liveEdits }
 
 // Reserve includes retained scan-side structures in the same logical budget.
 func (s *Index) Reserve(n uint64) bool {
@@ -72,6 +87,14 @@ func (s *Index) Reserve(n uint64) bool {
 }
 
 func (s *Index) Append(parent ID, name string, kind analysis.Kind, own analysis.Sizes) (ID, error) {
+	return s.append(parent, name, kind, own, true)
+}
+
+func (s *Index) AppendPlaceholder(parent ID, name string, own analysis.Sizes) (ID, error) {
+	return s.append(parent, name, analysis.Unknown, own, false)
+}
+
+func (s *Index) append(parent ID, name string, kind analysis.Kind, own analysis.Sizes, charged bool) (ID, error) {
 	// Charge a whole slab before allocating it, plus room for its pointer.
 	cost := uint64(len(name))
 	newChunk := s.length%chunkSize == 0
@@ -87,7 +110,7 @@ func (s *Index) Append(parent ID, name string, kind analysis.Kind, own analysis.
 	s.length++
 	id := s.length
 	e := s.at(id)
-	*e = Entry{Name: name, Parent: parent, Kind: kind, Own: own, Charged: true}
+	*e = Entry{Name: name, Parent: parent, Kind: kind, Own: own, Charged: charged}
 	if parent != 0 {
 		p := s.at(parent)
 		if p.last != 0 {
@@ -96,6 +119,11 @@ func (s *Index) Append(parent ID, name string, kind analysis.Kind, own analysis.
 			p.first = id
 		}
 		p.last = id
+	}
+	if s.live && charged {
+		for current := id; current != 0; current = s.at(current).Parent {
+			s.at(current).Total.Add(own)
+		}
 	}
 	return id, nil
 }
@@ -127,6 +155,45 @@ func (s *Index) Children(parent, cursor ID, limit int) (page []ID, next ID) {
 	return page, cursor
 }
 
+// NextChild returns the child after a previously observed ID, or the first
+// child if after is zero. Callers keep the index stable during a read.
+func (s *Index) NextChild(parent, after ID) ID {
+	if parent == 0 || parent > s.length {
+		return 0
+	}
+	if after == 0 {
+		return s.at(parent).first
+	}
+	if after <= s.length && s.at(after).Parent == parent {
+		return s.at(after).next
+	}
+	return 0
+}
+
+// VisitChildren reads siblings in observation order. The callback must not
+// modify or retain the entry pointer. The caller keeps the index stable.
+func (s *Index) VisitChildren(parent, after ID, visit func(ID, *Entry) bool) {
+	for id := s.NextChild(parent, after); id != 0; {
+		entry := s.at(id)
+		if !visit(id, entry) {
+			return
+		}
+		id = entry.next
+	}
+}
+
+// VisitEntries reads entries in observation order after the given ID.
+// As with VisitChildren, the caller keeps the index stable, and the callback
+// must not modify or retain the entry pointer.
+func (s *Index) VisitEntries(after ID, visit func(ID, *Entry) bool) {
+	for i := int(after) + 1; i <= s.Len(); i++ {
+		id := ID(i)
+		if !visit(id, s.at(id)) {
+			return
+		}
+	}
+}
+
 func (s *Index) Path(id ID) string {
 	if id == 0 || id > s.length {
 		return ""
@@ -156,13 +223,44 @@ func (s *Index) PathLess(a, b ID) bool {
 	return s.Path(a) < s.Path(b)
 }
 
-func (s *Index) Uncharge(id ID)    { s.at(id).Charged = false }
-func (s *Index) MarkPartial(id ID) { s.at(id).Partial = true }
-func (s *Index) Report(id ID, issue Issue) {
+func (s *Index) Uncharge(id ID) {
 	e := s.at(id)
-	e.Issue = issue
+	if s.live && e.Charged {
+		s.liveEdits++
+		for current := id; current != 0; current = s.at(current).Parent {
+			total := &s.at(current).Total
+			// Once a metric is unavailable, its exact value may be unknown
+			// until finalization recalculates it from the current owners.
+			if total.Missing&analysis.MissingAllocated == 0 {
+				total.Allocated -= e.Own.Allocated
+			}
+			if total.Missing&analysis.MissingApparent == 0 {
+				total.Apparent -= e.Own.Apparent
+			}
+		}
+		if e.first == 0 {
+			e.Total = analysis.Sizes{}
+		}
+	}
+	e.Charged = false
+}
+
+func (s *Index) MarkPartial(id ID) {
+	s.at(id).Partial = true
+	if s.live {
+		s.liveEdits++
+		for parent := s.at(id).Parent; parent != 0 && !s.at(parent).Partial; parent = s.at(parent).Parent {
+			s.at(parent).Partial = true
+		}
+	}
+}
+
+func (s *Index) Report(id ID, issue Issue) {
+	s.at(id).Issue = issue
 	if issue != SkippedMount {
-		e.Partial = true
+		s.MarkPartial(id)
+	} else if s.live {
+		s.liveEdits++
 	}
 }
 
@@ -173,6 +271,13 @@ func (s *Index) Finalize() {
 		return
 	}
 	s.finalized = true
+	if s.live {
+		// Rebuild directory aggregates. Leaf totals already match their
+		// final charged contribution and need no projection invalidation.
+		for id := s.length; id > 0; id-- {
+			s.at(id).Total = analysis.Sizes{}
+		}
+	}
 	for id := s.length; id > 0; id-- {
 		e := s.at(id)
 		if e.Charged {

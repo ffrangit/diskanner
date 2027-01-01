@@ -103,3 +103,25 @@ func TestSlabBudget(t *testing.T) {
 		t.Fatal(s.ReservedBytes(), s.Len())
 	}
 }
+
+func TestLiveRollups(t *testing.T) {
+	s := NewLive(0)
+	root, _ := s.Append(0, "/", analysis.Directory, analysis.Sizes{Allocated: 10})
+	dir, _ := s.Append(root, "d", analysis.Directory, analysis.Sizes{Allocated: 10})
+	alias, _ := s.Append(dir, "z", analysis.File, analysis.Sizes{Allocated: 512})
+	_, _ = s.Append(root, "a", analysis.File, analysis.Sizes{Allocated: 512})
+	s.Uncharge(alias)
+	skipped, _ := s.AppendPlaceholder(dir, "mount", analysis.Sizes{Missing: analysis.MissingAllocated})
+	s.Report(skipped, SkippedMount)
+	r, _ := s.Entry(root)
+	d, _ := s.Entry(dir)
+	if r.Total.Allocated != 532 || r.Total.Missing != 0 || r.Partial || d.Total.Allocated != 10 {
+		t.Fatal(r, d)
+	}
+	s.Report(dir, ReadError)
+	s.Finalize()
+	final, _ := s.Entry(root)
+	if !final.Partial || final.Total != r.Total {
+		t.Fatal(final, r)
+	}
+}

@@ -12,7 +12,7 @@ The scan is sequential, session-local and read-only. A path is inspected using m
 | `internal/analysis` | Represent both byte metrics and their availability, check overflow and select hard-link owners. |
 | `internal/store` | Store stable parent/child IDs, individual observations and coverage. Roll up contributions and provide cursor-based pages in observation order. |
 
-Go 1.25.6 is the project minimum. Its Linux `Readdirnames` implementation preserves valid directory entries with a zero inode number, which some filesystems return during enumeration. The pinned `golang.org/x/sys v0.45.0` dependency supplies descriptor-relative calls and kernel structures. The CLI, traversal and accounting need only the standard library beyond that adapter and Linux error constants.
+Go 1.25.6 was the phase 1 minimum. Its Linux `Readdirnames` implementation preserves valid directory entries with a zero inode number, which some filesystems return during enumeration. The integrated terminal dependencies raise the module minimum to Go 1.26.0. The pinned `golang.org/x/sys` dependency supplies descriptor-relative calls and kernel structures.
 
 ## Filesystem observations
 
@@ -37,22 +37,13 @@ The provisional default index budget is 256 MiB. Callers may set `scan.Options.I
 
 Streaming enumeration uses batches of 128 names. Sequential scanning supplies the reference for any future worker-pool experiment. A persistent database would enable larger sessions at the cost of disk traffic and lifecycle management. Its adoption depends on measured retention costs and target datasets.
 
-## Approved next phases
+## Phase 2 and later
 
-1. Introduce `internal/app` for session lifecycle, navigation and cancellable paged queries. Give each scan and query a generation so stale responses cannot replace a newer view. Publish stable revisions before permitting live reads of an active index.
-2. Introduce `internal/tui` with Bubble Tea v2, Lip Gloss v2 and Bubbles v2. Keep terminal events and rendering in presentation. Explorer, inspector and issues share breadcrumbs, proportional usage bars, a windowed table and a contextual action bar. Support arrow/Vim keys, mouse, clear focus markers and text coverage labels across color profiles. Keep navigation responsive while progress updates are coalesced. Implement directory-local search, filtering and sorting outside rendering.
-3. Measure keyboard latency, memory and throughput on native Linux, WSL 2 Linux storage and a Windows-backed mount. Evaluate bounded parallelism against the sequential reference with identical fixtures. The proposed interaction target is p95 below 100 ms from input to updated view during a million-entry scan.
-4. Evaluate global ranking, cross-directory search, persisted indexes and comparisons once session budgets are measured. Filesystem management actions require their own identity revalidation and approval before development.
+Phase 2 adds `internal/app` for scan lifecycle, navigation and queries, and `internal/tui` for events and terminal rendering. The summary command remains available. The [interactive design](tui.md) describes how live observations are published and how the interface presents them.
 
-The default metric is allocated bytes. The default scope is one mount. The default index is bounded and in memory. Worker counts, final budget, layout thresholds and the open-source license remain open for review.
+The phase 2 interaction target is p95 below 100 ms from input to a verified view on million-entry fixtures. The benchmark procedure reports cold opens, cached navigation, and actions that seek an exact window separately. Phase 3 will extend measurements to native Linux and Windows-backed WSL mounts and evaluate bounded parallelism against the sequential scanner.
 
-## Explorer design for phase 2
-
-The initial route is New scan → Explorer. Inspector shows a selected entry's own bytes, charged contribution and coverage. Issues links back to its entry and preserves the previous selection. Empty directories, empty search results, permission failures, cancelled scans and skipped mounts have distinct English labels. Use a numeric share plus a proportional bar; label a partial denominator as “Share of observed”. Keep IEC units in the table and exact bytes in the inspector.
-
-The wide layout places the inspector beside the table. At intermediate widths drop the graphical share before the numeric size. In compact terminals move details to their own view. Use a calm terminal background, teal active surfaces, cyan focus, amber partial coverage and red blocking errors. A selection marker, active panel label and text state remain usable in monochrome. Validate light, dark, ANSI 16-color and True Color rendering. Escape control characters in displayed filenames.
-
-Arrow keys and Vim keys navigate. Enter opens, Tab changes focus, / searches locally, f filters, s sorts, m changes metric, i opens issues and ? shows help. Esc closes the active input or panel. Contextual actions and help share their bindings. Support mouse selection, scrolling and breadcrumb navigation. Preserve selection by entry ID when order changes. Keep progress indeterminate until meaningful totals exist.
+Global ranking, cross-directory search, persisted indexes and comparisons are later work. Filesystem management actions require their own identity revalidation and approval before development.
 
 ## References
 
