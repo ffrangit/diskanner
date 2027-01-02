@@ -485,8 +485,8 @@ sequential path. Keep binaries, fixtures, CPU affinity and `GOMAXPROCS`
 fixed for the comparison. The Linux summary controller alternates the
 order inside each pair and checks complete output and exit-status parity.
 The PTY controller independently verifies each rendered frame. It samples
-process descriptors approximately every 20 ms during output handling, so
-the largest sample is a lower bound on the true peak.
+process descriptors approximately every 20 ms during output handling and
+reports the largest sampled count.
 
 ```sh
 go build -buildvcs=false -o "$work/pool" ./cmd/diskanner
@@ -518,3 +518,91 @@ a sequential prime on the same fixture. Cancellation is measured from the
 key write to the first independently verified `Cancelled` frame. The
 report includes the observed prefix on both sides of the action, since a
 periodic screen refresh can lag the accepted-entry count in the scanner.
+
+### Warm WSL 2 results
+
+The tests ran on ext4 in WSL 2, Linux 6.18.58.1, AMD Ryzen 7 7445HS and
+Go 1.27.5. The summary and Go runs used CPUs 2–5 and `GOMAXPROCS=4`.
+On a flat fixture with 100,001 entries, the sequential reference at
+`175ec6f` and the pool build with one worker took medians of 0.608 s
+and 0.607 s over ten pairs. Peak process RSS was 17.6 MiB for both.
+
+Each pool comparison below used ten serial, alternating pairs on that
+same fixture. Speedup is the median of the per-pair ratios `one / pool`.
+The approximate 95% intervals resample the paired ratios 10,000 times.
+Each speedup uses its own paired reference block. The
+one-worker medians varied from 0.632 to 1.173 s across the four blocks.
+
+| Workers | Paired reference median | Pool median | Pool entries/s | Paired speedup and interval | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0.632 s | 1.623 s | 61,605 | 0.373× (0.367–0.401) | 17.6 MiB |
+| 4 | 1.154 s | 1.735 s | 57,646 | 0.666× (0.640–0.671) | 17.6 MiB |
+| 8 | 0.952 s | 1.306 s | 76,569 | 0.729× (0.682–0.835) | 17.6 MiB |
+| 16 | 1.173 s | 1.199 s | 83,405 | 0.974× (0.930–1.091) | 17.6 MiB |
+
+The paired median system times rose from 0.529 to 1.694 s at two workers
+and from 0.956 to 1.433 s at sixteen. These process counters show higher
+system CPU time on this workload. They cannot isolate the source of
+kernel, virtual machine, or runtime contention.
+
+The warm Wide4096 Go fixture had the following cumulative allocation
+medians across three samples of three scans per setting. The same
+benchmark also ran Tree64x64, Depth96 and Links4096 at every setting.
+
+| Workers | Wide4096 B/op | Wide4096 allocations/op |
+| ---: | ---: | ---: |
+| 1 | 648,058 | 12,596 |
+| 2 | 650,002 | 12,622 |
+| 4 | 650,936 | 12,627 |
+| 8 | 654,538 | 12,640 |
+| 16 | 656,792 | 12,660 |
+
+The large-fixture pilots matched the sequential summary byte for byte,
+including the partial result of exactly 697,216 entries at 64 MiB. Each
+cell shows the paired reference and candidate wall times. The branched
+two-worker test used medians from three pairs. The remaining cells used
+one pair each, after priming the fixture once per topology.
+
+| Workers | Branched million | Flat million | Flat, 64 MiB |
+| ---: | ---: | ---: | ---: |
+| 2 | 13.094 → 35.637 s | 10.806 → 30.698 s | 4.351 → 11.370 s |
+| 4 | 8.964 → 16.052 s | 6.828 → 17.527 s | 7.719 → 12.412 s |
+| 8 | 11.535 → 18.556 s | 6.428 → 10.707 s | 6.984 → 6.322 s |
+| 16 | 9.278 → 13.513 s | 11.609 → 8.848 s | 5.575 → 6.272 s |
+
+Peak summary RSS for the pool ranged from 118.6 to 122.2 MiB in the
+full-fixture pilots and from 86.1 to 86.9 MiB with the 64 MiB index budget.
+The largest per-pair increase in process RSS was 3.0 MiB. The logical
+index reservation and the temporary pool have different lifetimes.
+
+Four additional alternating pairs rechecked the flat-million result at
+sixteen workers. The sequential and pool medians were 5.006 s
+and 6.177 s. Every paired speedup was below one, with a range of
+0.787–0.874×. The throughput criteria for selecting a parallel default
+were unmet on this host.
+
+The flat-million PTY runs verified 1,420 actions without a timeout.
+There were two runs at one worker and one run per other setting. The p95
+column is the highest group observed within one scan state. The three
+actions crossing into completion took 6.0–36.9 ms. Cancellation was
+measured twice per setting after at least 200,000 displayed entries.
+
+| Workers | Highest same-state p95 | Peak sampled descriptors | Peak PTY RSS | Cancel to verified frame |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 16.8 ms | 12 | 134.2 MiB | 18.8–19.2 ms |
+| 2 | 15.3 ms | 15 | 135.4 MiB | 19.2–19.6 ms |
+| 4 | 4.4 ms | 19 | 138.9 MiB | 24.0–41.2 ms |
+| 8 | 9.5 ms | 27 | 137.8 MiB | 19.1–20.8 ms |
+| 16 | 14.6 ms | 43 | 129.4 MiB | 19.3–19.7 ms |
+
+The last descriptor sample after every cancellation had ten process
+descriptors while the explorer was still open. The cancellation frames
+showed coherent prefixes and kept the stop reason visible.
+
+The marked nested fixture verified another 272 actions across two runs
+with exact rank windows, one at one worker and one at sixteen. Cold
+openings during scanning took 22.9 and 24.0 ms. Both runs checked End,
+cross-window Page Up and Page Down, and a metric change with a distant
+anchor, without timeouts. The throughput and interaction results apply
+to warm WSL 2 ext4. Cold caches, native Linux, HDDs and Windows-backed WSL
+mounts remain unmeasured for this pool.
