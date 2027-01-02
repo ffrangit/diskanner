@@ -887,3 +887,170 @@ documentation](https://pkg.go.dev/runtime/pprof#hdr-Types_of_profiles).
 The study did not have kernel tracing through `strace`, `perf` or eBPF.
 It cannot isolate VFS locks, host scheduling or physical I/O, and covers
 neither cold caches nor native Linux, HDDs or Windows-backed mounts.
+
+## Two-name observation ranges on WSL 2 ext4
+
+The range implementation reserves the same result slots as the
+single-name pool at `9862012`. A group of up to `2 * workers` names uses
+at most `workers` queued tasks, each holding one or two adjacent names.
+If a group has fewer names than workers, each name uses its own range.
+The workers check cancellation before every name and report completion
+once per range. The coordinator joins the group before admitting
+results in DFS order. The descriptor reserve and one-worker default
+are the same as the reference.
+
+### Handoffs and paired throughput
+
+The runs used the warm ext4 fixtures and WSL 2 host above,
+`GOMAXPROCS=4`, CPUs 2–5 and the default index budget. The summary
+controller primed both binaries and checked identical complete
+output, including sizes, coverage, issues and skipped mounts, within
+each comparison. Every row used twelve alternating pairs. Values in
+the speedup column are medians of the per-pair ratios `old / range`,
+or `sequential / range` for the last row. The 95% intervals use
+10,000 bootstrap resamples of the paired ratios.
+
+| Fixture and comparison | Median wall, reference → range | Entries/s, reference → range | Paired speedup (95% interval) |
+| --- | ---: | ---: | ---: |
+| Flat, old 2 → range 2 | 2.283 → 1.873 s | 43,804 → 53,402 | 1.207× (1.188–1.238) |
+| Flat, old 1 → range 1 | 0.797 → 0.772 s | 125,493 → 129,526 | 1.017× (0.988–1.037) |
+| Tree64x64, old 2 → range 2 | 72.4 → 69.8 ms | 57,489 → 59,619 | 1.022× (0.987–1.061) |
+| Flat, old 16 → range 16 | 0.726 → 0.760 s | 137,799 → 131,542 | 0.959× (0.937–0.980) |
+| Flat, old 16 → range 16, repeat | 0.684 → 0.719 s | 146,223 → 139,146 | 0.965× (0.936–0.969) |
+| Flat, sequential → range 2 | 0.595 → 1.604 s | 168,026 → 62,343 | 0.369× (0.348–0.391) |
+
+The flat two-worker gain clears the 15% target. Median process user
+CPU fell from 0.721 to 0.565 s and system CPU from 2.281 to 1.874 s
+within that comparison. The sequential mode and Tree64x64 met the
+3% regression allowance. The flat sixteen-worker configuration
+exceeded that allowance in both blocks. Combining the two
+sixteen-worker blocks gives a median speedup of 0.9619× with a
+95% interval of 0.9434–0.9697, stratifying the bootstrap by block.
+The full performance criteria are unmet on this host.
+
+Independent overlay traces confirmed the handoff counts. At two
+workers the flat scan still made 100,000 child `openat2` calls in
+25,000 groups. Sends and completion signals each fell from 100,000
+to 50,000. Tree64x64 had 512 groups of two, 336 of three and 272 of
+four. The pool still observed 3,120 of its 4,160 children, and both
+handoff counts fell from 3,120 to 2,240. Skip the overlay for normal
+timing. The accounting tests additionally compare exact full and
+budget-limited indexes, DFS IDs and hard-link ownership against the
+sequential engine.
+
+Logical index usage matched the reference at 97.99 B/entry on
+Wide4096 and 96.56 B/entry on Tree64x64. On Wide4096 the two-worker
+medians changed from 649,997 to 649,949 B/op, and from 12,622 to
+12,621 allocations/op. On Tree64x64 they changed from 659,994 to
+657,272 B/op, with 13,268 allocations/op in both. Each median is
+based on three samples of three scans. These are cumulative Go heap
+allocations. The normal summary runs had equal measured peak RSS
+within each paired block.
+
+### Terminal verification
+
+The PTY controller verified frame contents during and after each scan.
+The p95 shown is the highest across the action and scan-state groups
+in each run, including a transition group when observed. The two
+fixtures exercised selection, metric changes, opening a wide
+directory, and movement across rank windows.
+
+| Fixture | Build and workers | Verified actions | Highest p95 | Peak sampled FDs |
+| --- | --- | ---: | ---: | ---: |
+| Flat million | Old, 2 | 490 | 21.0 ms | 15 |
+| Flat million | Range, 2 | 515 | 10.2 ms | 15 |
+| Flat million | Range, 1 | 317 | 10.7 ms | 12 |
+| Marked nested million | Old, 2 | 199 | 33.1 ms | 16 |
+| Marked nested million | Range, 2 | 199 | 47.7 ms | 16 |
+
+All measurements in the table completed without a frame timeout. The
+marked fixture's cold-open samples were 20.8 and 43.7 ms respectively.
+In a separate run per build after at least 200,000 displayed entries,
+cancellation reached a verified frame in 37.0 and 19.2 ms. Each run
+ended at 10 sampled descriptors while the explorer was still open.
+Peak process RSS in the two-worker flat PTY runs was 136.6 MiB for
+the old pool and 140.0 MiB for ranges. The marked runs recorded
+137.0 and 136.7 MiB respectively.
+The candidate passed the 100 ms interaction target. Single runs
+provide a threshold check with limited samples for some actions.
+
+One earlier cold-open attempt used stale marker metadata beside
+files that had returned to zero length. Its timeout was excluded from
+the latency comparison after checking the marker sizes and repeating
+both builds on the intact marked fixture.
+
+### Reproduction
+
+Use the `FLAT` and `TREE` fixtures defined above. Use separate
+temporary directories for raw results and for the baseline export.
+Build both binaries and the TUI with the same Go toolchain and
+`-buildvcs=false`.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/baseline"
+git archive 9862012 | tar -x -C "$work/baseline"
+export GOMAXPROCS=4
+(
+  cd "$work/baseline"
+  go build -buildvcs=false -o "$work/base" ./cmd/diskanner
+  go build -buildvcs=false -o "$work/base-tui" ./cmd/diskanner-tui
+)
+go build -buildvcs=false -o "$work/range" ./cmd/diskanner
+go build -buildvcs=false -o "$work/range-tui" ./cmd/diskanner-tui
+run_pairs() {
+  taskset -c 2-5 python3 benchmarks/scan/compare.py \
+    --baseline "$1" --candidate "$work/range" --baseline-workers "$2" \
+    --candidate-workers "$3" --root "$4" --entries "$5" --pairs 12 > "$work/$6.json"
+}
+run_pairs "$work/base" 2 2 "$FLAT" 100001 flat-w2
+run_pairs "$work/base" 1 1 "$FLAT" 100001 flat-w1
+run_pairs "$work/base" 2 2 "$TREE" 4161 tree-w2
+run_pairs "$work/base" 16 16 "$FLAT" 100001 flat-w16
+run_pairs "$work/range" 1 2 "$FLAT" 100001 sequential-vs-range
+run_pairs "$work/base" 16 16 "$FLAT" 100001 flat-w16-repeat
+```
+
+To reproduce an interval, collect `baseline.seconds / candidate.seconds`
+for each pair and compute its median. Use a seeded Python
+`random.Random(9862012)` and `choices(ratios, k=len(ratios))` to
+resample each block 10,000 times. For several blocks, draw within
+each block before computing the resample median over all draws.
+Sort the medians and take the values at zero-based indices 249 and
+9749.
+
+For handoff counts, copy the current `benchmarks/scan/trace_diagnostics.py`
+into the temporary baseline export. Follow the group annotation recipe
+above from each source directory, using an independent overlay directory
+and test binary per revision. The `task_handoffs` field gives the actual
+send and completion counts.
+
+Use test binaries built with `go test -c ./internal/scan` in each
+source tree for the allocation comparisons. For each binary, run
+with workers 1, 2 and 16, setting `DISKANNER_SCAN_WORKERS` and using
+`taskset -c 2-5` with
+`-test.run='^$' -test.bench='^BenchmarkScan/(Wide4096|Tree64x64)$' -test.benchmem -test.benchtime=3x -test.count=3`.
+
+Use the Python environment from the PTY verification procedure.
+`FLAT_MILLION` is the unmarked wide directory and `MARKED` is the
+directory containing `markers.json` and `nested/wide` with intact markers.
+
+```sh
+DISKANNER_TEST_TUI="$work/range-tui" python3 -m unittest discover -s benchmarks/tui
+for build in base range; do
+  taskset -c 2-5 python3 benchmarks/tui/measure.py --binary "$work/$build-tui" \
+    --root "$FLAT_MILLION" --scan-workers 2 --output "$work/$build-flat-pty.json"
+  taskset -c 2-5 python3 benchmarks/tui/measure.py --binary "$work/$build-tui" \
+    --root "$MARKED/nested" --markers "$MARKED/markers.json" --scan-workers 2 \
+    --phase active --min-active-entries 400000 --deep windows --window-samples 4 \
+    --output "$work/$build-nested-pty.json"
+  taskset -c 2-5 python3 benchmarks/tui/measure.py --binary "$work/$build-tui" \
+    --root "$FLAT_MILLION" --scan-workers 2 --cancel-after 200000 \
+    --output "$work/$build-cancel-pty.json"
+done
+taskset -c 2-5 python3 benchmarks/tui/measure.py --binary "$work/range-tui" \
+  --root "$FLAT_MILLION" --scan-workers 1 --output "$work/default-flat-pty.json"
+```
+
+The measured speedups apply to warm WSL 2 ext4 on this host. Native
+Linux, cold caches, HDDs and Windows-backed mounts remain unmeasured.
