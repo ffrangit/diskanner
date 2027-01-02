@@ -57,9 +57,10 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	flags.SetOutput(io.Discard)
 	flags.Usage = func() {}
 	budget := flags.Uint64("index-budget", store.DefaultBudget, "session index budget in bytes")
+	workers := flags.Int("scan-workers", 1, "maximum workers observing one directory")
 	writeUsage := func() error {
 		var usage strings.Builder
-		usage.WriteString("Usage: diskanner [-index-budget BYTES] [--] PATH\n")
+		usage.WriteString("Usage: diskanner [-index-budget BYTES] [-scan-workers N] [--] PATH\n")
 		flags.SetOutput(&usage)
 		flags.PrintDefaults()
 		_, err := io.WriteString(errOut, usage.String())
@@ -80,8 +81,12 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		_ = writeUsage()
 		return 2
 	}
+	if *workers < 1 || *workers > scan.MaxWorkers {
+		fmt.Fprintf(errOut, "Scan workers must be between 1 and %d.\n", scan.MaxWorkers)
+		return 2
+	}
 	path := flags.Arg(0)
-	s, err := scan.Run(ctx, path, scan.Options{IndexBudget: *budget})
+	s, err := scan.Run(ctx, path, scan.Options{IndexBudget: *budget, Workers: *workers})
 	if err != nil {
 		fmt.Fprintf(errOut, "Scan stopped: %q\n", err.Error())
 	}

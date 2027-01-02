@@ -8,12 +8,13 @@ import (
 	"testing"
 
 	"github.com/ffrangit/diskanner/internal/analysis"
+	"github.com/ffrangit/diskanner/internal/scan"
 	"github.com/ffrangit/diskanner/internal/store"
 )
 
 func TestSessionLifecycle(t *testing.T) {
 	root := t.TempDir()
-	s := NewSession(t.Context(), 0)
+	s := NewSession(t.Context(), scan.Options{})
 	first := s.Start(Target{Path: root})
 	if first == nil || s.Status != Scanning {
 		t.Fatal(s)
@@ -57,7 +58,7 @@ func TestDirectoryQueryAndNavigation(t *testing.T) {
 	must(t, os.Truncate(big, 1<<20))
 	must(t, os.WriteFile(filepath.Join(root, "SMALL"), []byte("abc"), 0600))
 
-	s := NewSession(t.Context(), 0)
+	s := NewSession(t.Context(), scan.Options{})
 	job := s.Start(Target{Path: root})
 	s.Finish(job.Run())
 	q := Query{Directory: store.Root, Metric: Apparent, Refresh: true}
@@ -113,7 +114,7 @@ func TestPartialAndIssuesQueries(t *testing.T) {
 		deep = filepath.Join(deep, "d")
 		must(t, os.Mkdir(deep, 0700))
 	}
-	s := NewSession(t.Context(), 0)
+	s := NewSession(t.Context(), scan.Options{})
 	job := s.Start(Target{Path: root})
 	s.Finish(job.Run())
 	if s.Status != Partial {
@@ -128,7 +129,7 @@ func TestPartialAndIssuesQueries(t *testing.T) {
 	if detail.Entry.Kind != analysis.Directory || detail.Entry.Issue != row.Issue {
 		t.Fatal(detail)
 	}
-	limited := NewSession(t.Context(), 1)
+	limited := NewSession(t.Context(), scan.Options{IndexBudget: 1})
 	result := limited.Start(Target{Path: root}).Run()
 	if result.Status != Failed || !errors.Is(result.Err, store.ErrLimit) {
 		t.Fatal(result)

@@ -115,6 +115,11 @@ func TestArgumentDiagnostics(t *testing.T) {
 	if code := run(t.Context(), []string{"--", argument}, io.Discard, &diagnostics); code != 0 {
 		t.Fatalf("escaped path exit %d, want 0", code)
 	}
+	diagnostics.Reset()
+	if code := run(t.Context(), []string{"-scan-workers", "17", "--", argument}, io.Discard, &diagnostics); code != 2 ||
+		!strings.Contains(diagnostics.String(), "Scan workers must be between 1 and 16") {
+		t.Fatalf("invalid worker count: exit %d, diagnostic %q", code, diagnostics.String())
+	}
 }
 
 func TestInterrupts(t *testing.T) {

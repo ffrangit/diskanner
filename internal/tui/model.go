@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/term"
 	"github.com/ffrangit/diskanner/internal/app"
+	"github.com/ffrangit/diskanner/internal/scan"
 	"github.com/ffrangit/diskanner/internal/store"
 )
 
@@ -125,7 +126,7 @@ type detailMsg struct {
 	path                string
 }
 
-func Run(ctx context.Context, initial string, budget uint64, in *os.File, out io.Writer) (err error) {
+func Run(ctx context.Context, initial string, options scan.Options, in *os.File, out io.Writer) (err error) {
 	file, ok := out.(*os.File)
 	if !ok || !term.IsTerminal(in.Fd()) || !term.IsTerminal(file.Fd()) {
 		return errors.New("interactive mode requires terminal input and output")
@@ -142,7 +143,7 @@ func Run(ctx context.Context, initial string, budget uint64, in *os.File, out io
 		return err
 	}
 	defer output.Close()
-	m := newModel(lifetime, initial, budget, os.Getenv("DISKANNER_THEME"))
+	m := newModel(lifetime, initial, options, os.Getenv("DISKANNER_THEME"))
 	defer m.close()
 	_, err = tea.NewProgram(m, tea.WithContext(lifetime), tea.WithInput(&pasteInput{File: in}),
 		tea.WithFilter(terminalInputFilter),
@@ -153,9 +154,9 @@ func Run(ctx context.Context, initial string, budget uint64, in *os.File, out io
 	return err
 }
 
-func newModel(ctx context.Context, initial string, budget uint64, theme string) *model {
+func newModel(ctx context.Context, initial string, options scan.Options, theme string) *model {
 	m := &model{
-		ctx: ctx, session: app.NewSession(ctx, budget), nav: app.NewNavigation(), issueNav: app.NewNavigation(),
+		ctx: ctx, session: app.NewSession(ctx, options), nav: app.NewNavigation(), issueNav: app.NewNavigation(),
 		width: 80, height: 24, theme: theme, dark: theme != "light",
 		searches: make(map[store.ID]string), path: textinput.New(), search: textinput.New(),
 	}

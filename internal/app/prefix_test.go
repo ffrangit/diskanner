@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ffrangit/diskanner/internal/analysis"
+	"github.com/ffrangit/diskanner/internal/scan"
 	"github.com/ffrangit/diskanner/internal/store"
 )
 
@@ -72,7 +73,7 @@ func TestPrefixMatchesFullRankings(t *testing.T) {
 }
 
 func TestListingRejectsEqualRevisionFromAnotherJob(t *testing.T) {
-	session := NewSession(t.Context(), 0)
+	session := NewSession(t.Context(), scan.Options{})
 	scan := func(name string) *Job {
 		t.Helper()
 		root := t.TempDir()

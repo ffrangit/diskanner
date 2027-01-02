@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ffrangit/diskanner/internal/analysis"
+	"github.com/ffrangit/diskanner/internal/scan"
 	"github.com/ffrangit/diskanner/internal/store"
 )
 
@@ -105,7 +106,7 @@ func BenchmarkWideListing(b *testing.B) {
 		}
 		budget = n
 	}
-	session := NewSession(b.Context(), budget)
+	session := NewSession(b.Context(), scan.Options{IndexBudget: budget})
 	job := session.Start(Target{Path: path})
 	session.Finish(job.Run())
 	if session.Status != Complete && session.Status != Partial {
@@ -149,7 +150,7 @@ func BenchmarkDirectoryOpening(b *testing.B) {
 		}
 		budget = n
 	}
-	session := NewSession(b.Context(), budget)
+	session := NewSession(b.Context(), scan.Options{IndexBudget: budget})
 	job := session.Start(Target{Path: path})
 	session.Finish(job.Run())
 	if session.Status != Complete && session.Status != Partial {

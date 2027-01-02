@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ffrangit/diskanner/internal/scan"
 	"github.com/ffrangit/diskanner/internal/store"
 	"github.com/ffrangit/diskanner/internal/tui"
 )
@@ -28,9 +29,10 @@ func run(ctx context.Context, args []string, in *os.File, out, errOut io.Writer)
 	flags.SetOutput(io.Discard)
 	flags.Usage = func() {}
 	budget := flags.Uint64("index-budget", store.DefaultBudget, "session index budget in bytes")
+	workers := flags.Int("scan-workers", 1, "maximum workers observing one directory")
 	writeUsage := func() error {
 		var usage strings.Builder
-		usage.WriteString("Usage: diskanner-tui [-index-budget BYTES] [--] [PATH]\n")
+		usage.WriteString("Usage: diskanner-tui [-index-budget BYTES] [-scan-workers N] [--] [PATH]\n")
 		flags.SetOutput(&usage)
 		flags.PrintDefaults()
 		_, err := io.WriteString(errOut, usage.String())
@@ -51,7 +53,11 @@ func run(ctx context.Context, args []string, in *os.File, out, errOut io.Writer)
 		_ = writeUsage()
 		return 2
 	}
-	if err := tui.Run(ctx, flags.Arg(0), *budget, in, out); err != nil {
+	if *workers < 1 || *workers > scan.MaxWorkers {
+		fmt.Fprintf(errOut, "Scan workers must be between 1 and %d.\n", scan.MaxWorkers)
+		return 2
+	}
+	if err := tui.Run(ctx, flags.Arg(0), scan.Options{IndexBudget: *budget, Workers: *workers}, in, out); err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return 130
 		}

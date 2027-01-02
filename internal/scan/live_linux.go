@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/ffrangit/diskanner/internal/analysis"
 	"github.com/ffrangit/diskanner/internal/store"
 )
 
@@ -14,16 +13,16 @@ type Live struct {
 	mu       sync.RWMutex
 	session  *Session
 	revision uint64
-	rootKind analysis.Kind
+	options  Options
 }
 
 func NewLive(opts Options) *Live {
-	return &Live{session: &Session{Index: store.NewLive(opts.IndexBudget)}, rootKind: opts.RootKind}
+	return &Live{session: &Session{Index: store.NewLive(opts.IndexBudget)}, options: opts}
 }
 
 // Run executes the single scan associated with this Live.
 func (l *Live) Run(ctx context.Context, path string) (*Session, error) {
-	return run(ctx, path, l.session, l, l.rootKind)
+	return run(ctx, path, l.session, l, l.options)
 }
 
 // Read exposes one coherent revision for the lifetime of read. Copy any

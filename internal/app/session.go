@@ -77,14 +77,14 @@ type Session struct {
 	Status Status
 	Err    error
 
-	parent context.Context
-	budget uint64
-	next   uint64
-	queued *Target
+	parent  context.Context
+	options scan.Options
+	next    uint64
+	queued  *Target
 }
 
-func NewSession(parent context.Context, budget uint64) Session {
-	return Session{parent: parent, budget: budget, Status: Idle}
+func NewSession(parent context.Context, options scan.Options) Session {
+	return Session{parent: parent, options: options, Status: Idle}
 }
 
 func (s *Session) Running() bool { return s.Status == Scanning || s.Status == Cancelling }
@@ -106,12 +106,14 @@ func (s *Session) Start(target Target) *Job {
 	case File:
 		kind = analysis.File
 	}
+	options := s.options
+	options.RootKind = kind
 	s.Job = &Job{
 		Generation: s.next,
 		Target:     target,
 		ctx:        ctx,
 		cancel:     cancel,
-		live:       scan.NewLive(scan.Options{IndexBudget: s.budget, RootKind: kind}),
+		live:       scan.NewLive(options),
 		source:     new(listingSource),
 	}
 	s.Status, s.Err = Scanning, nil

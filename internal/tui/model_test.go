@@ -11,11 +11,12 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ffrangit/diskanner/internal/app"
+	"github.com/ffrangit/diskanner/internal/scan"
 	"github.com/ffrangit/diskanner/internal/store"
 )
 
 func TestNewScanKeyboard(t *testing.T) {
-	m := newModel(t.Context(), "", 0, "dark")
+	m := newModel(t.Context(), "", scan.Options{}, "dark")
 	m.Init()
 	drive(m, press(m, tea.KeyEnter))
 	requireView(t, m, "Enter a path")
@@ -190,7 +191,7 @@ func TestWindowedRendering(t *testing.T) {
 
 func scanFixture(t *testing.T, path string) *model {
 	t.Helper()
-	m := newModel(t.Context(), path, 0, "dark")
+	m := newModel(t.Context(), path, scan.Options{}, "dark")
 	m.screen = explorer
 	job := m.session.Start(app.Target{Path: path})
 	_, cmd := m.Update(job.Run())
@@ -245,7 +246,7 @@ func TestEscapedPathFromPasteIsScannedExactly(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, name)
 			must(t, os.WriteFile(path, []byte("exact"), 0600))
-			m := newModel(t.Context(), "", 0, "dark")
+			m := newModel(t.Context(), "", scan.Options{}, "dark")
 			m.Init()
 			_, cmd := m.Update(tea.PasteMsg{Content: path})
 			drive(m, cmd)
@@ -298,7 +299,7 @@ func TestBudgetKeepsCountsAndStopReason(t *testing.T) {
 	for i := range 150 {
 		must(t, os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%03d", i)), nil, 0600))
 	}
-	m := newModel(t.Context(), root, 13000, "dark")
+	m := newModel(t.Context(), root, scan.Options{IndexBudget: 13000}, "dark")
 	m.screen = explorer
 	job := m.session.Start(app.Target{Path: root})
 	_, cmd := m.Update(job.Run())
@@ -450,7 +451,7 @@ func TestCompactPartialResultsKeepAllCounts(t *testing.T) {
 	for i := range 150 {
 		must(t, os.WriteFile(filepath.Join(root, fmt.Sprintf("entry-%03d", i)), nil, 0600))
 	}
-	m := newModel(t.Context(), root, 13000, "dark")
+	m := newModel(t.Context(), root, scan.Options{IndexBudget: 13000}, "dark")
 	m.screen = explorer
 	job := m.session.Start(app.Target{Path: root})
 	_, cmd := m.Update(job.Run())
@@ -495,7 +496,7 @@ func TestSelectionKeyDuringFinalizationUsesFinalListing(t *testing.T) {
 	for _, name := range []string{"a", "b"} {
 		must(t, os.WriteFile(filepath.Join(root, name), nil, 0600))
 	}
-	m := newModel(t.Context(), root, 0, "dark")
+	m := newModel(t.Context(), root, scan.Options{}, "dark")
 	m.screen = explorer
 	job := m.session.Start(app.Target{Path: root})
 	finished := job.Run()

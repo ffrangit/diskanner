@@ -13,6 +13,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"golang.org/x/sys/unix"
+
+	"github.com/ffrangit/diskanner/internal/scan"
 )
 
 func TestCancelledTerminalRestoresStateWithOutputPaused(t *testing.T) {
@@ -48,7 +50,7 @@ func TestCancelledTerminalRestoresStateWithOutputPaused(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	root := t.TempDir()
-	go func() { done <- Run(ctx, root, 0, slave, slave) }()
+	go func() { done <- Run(ctx, root, scan.Options{Workers: 4}, slave, slave) }()
 	select {
 	case <-ready:
 	case err := <-done:
@@ -146,7 +148,7 @@ func launchTestTUI(t *testing.T, master, slave *os.File) (*ttyCapture, <-chan er
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		done <- Run(ctx, "", 0, slave, slave)
+		done <- Run(ctx, "", scan.Options{}, slave, slave)
 	}()
 	t.Cleanup(func() {
 		cancel()

@@ -24,4 +24,9 @@ func TestArgumentsAndTerminalRequirement(t *testing.T) {
 		!strings.Contains(diagnostics.String(), "requires terminal input and output") {
 		t.Fatal(got, diagnostics.String())
 	}
+	diagnostics.Reset()
+	if got := run(t.Context(), []string{"-scan-workers", "0"}, os.Stdin, io.Discard, &diagnostics); got != 2 ||
+		!strings.Contains(diagnostics.String(), "Scan workers must be between 1 and 16") {
+		t.Fatal(got, diagnostics.String())
+	}
 }
