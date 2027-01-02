@@ -171,7 +171,7 @@ class Fixture:
             return observed == self.limit == self.total
         if status == "Partial":
             return observed == self.limit < self.total
-        return status == "Scanning" and 1 <= observed <= self.limit
+        return status in ("Scanning", "Cancelled") and 1 <= observed <= self.limit
 
     def directory(self, path, observed):
         if path == self.root:

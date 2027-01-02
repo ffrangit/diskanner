@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/ffrangit/diskanner/internal/store"
@@ -12,6 +13,15 @@ import (
 // Each scan starts with an empty index. B.Loop excludes dataset creation,
 // cleanup and the priming scan. Fixed names and topology need no random seed.
 func BenchmarkScan(b *testing.B) {
+	var workers int
+	if text := os.Getenv("DISKANNER_SCAN_WORKERS"); text != "" {
+		var err error
+		workers, err = strconv.Atoi(text)
+		must(b, err)
+		if workers < 1 || workers > MaxWorkers {
+			b.Fatalf("workers must be between 1 and %d", MaxWorkers)
+		}
+	}
 	for _, shape := range []string{"Wide4096", "Tree64x64", "Depth96", "Links4096", "Million"} {
 		b.Run(shape, func(b *testing.B) {
 			if shape == "Million" && os.Getenv("DISKANNER_BENCH_MILLION") != "1" {
@@ -54,17 +64,24 @@ func BenchmarkScan(b *testing.B) {
 				}
 				count = 4098
 			}
-			scan := func() *Session {
-				b.Helper()
-				s, err := Run(b.Context(), root, Options{})
-				must(b, err)
-				if e, _ := s.Index.Entry(store.Root); e.Partial || s.Index.Len() != count {
-					b.Fatalf("incomplete fixture: %d entries, %d issues", s.Index.Len(), s.Issues)
-				}
-				return s
+			reference, err := Run(b.Context(), root, Options{Workers: 1})
+			must(b, err)
+			wantRoot, ok := reference.Index.Entry(store.Root)
+			if !ok || wantRoot.Partial || reference.Index.Len() != count || reference.Issues != 0 || reference.SkippedMounts != 0 {
+				b.Fatalf("incomplete reference fixture: %d entries, %d issues", reference.Index.Len(), reference.Issues)
 			}
-			prime := scan()
-			reserved := prime.Index.ReservedBytes()
+			reserved := reference.Index.ReservedBytes()
+			reference = nil
+			scan := func() {
+				b.Helper()
+				s, err := Run(b.Context(), root, Options{Workers: workers})
+				must(b, err)
+				if e, _ := s.Index.Entry(store.Root); e != wantRoot || s.Index.Len() != count ||
+					s.Issues != 0 || s.SkippedMounts != 0 || s.Index.ReservedBytes() != reserved {
+					b.Fatalf("result differs from the reference: %d entries, %d issues", s.Index.Len(), s.Issues)
+				}
+			}
+			scan()
 			b.ReportAllocs()
 			for b.Loop() {
 				scan()

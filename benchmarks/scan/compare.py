@@ -12,10 +12,12 @@ import tempfile
 import time
 
 
-def scan(binary, root, budget):
+def scan(binary, root, budget, workers):
     command = [str(binary)]
     if budget is not None:
         command.extend(("-index-budget", str(budget)))
+    if workers is not None:
+        command.extend(("-scan-workers", str(workers)))
     command.extend(("--", str(root)))
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         start = time.perf_counter_ns()
@@ -48,6 +50,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--baseline-workers", type=int, choices=range(1, 17), metavar="N")
+    parser.add_argument("--candidate-workers", type=int, choices=range(1, 17), metavar="N")
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--entries", type=int, required=True)
     parser.add_argument("--budget", type=int)
@@ -59,9 +63,10 @@ def main():
 
     root = args.root.absolute()
     binaries = {"baseline": args.baseline.absolute(), "candidate": args.candidate.absolute()}
-    reference, _ = scan(binaries["baseline"], root, args.budget)
+    workers = {"baseline": args.baseline_workers, "candidate": args.candidate_workers}
+    reference, _ = scan(binaries["baseline"], root, args.budget, workers["baseline"])
     verify(reference, args.entries, args.budget_stop)
-    prime, _ = scan(binaries["candidate"], root, args.budget)
+    prime, _ = scan(binaries["candidate"], root, args.budget, workers["candidate"])
     if prime != reference:
         raise RuntimeError(f"candidate prime differs from baseline: {prime!r} != {reference!r}")
 
@@ -69,7 +74,7 @@ def main():
     for pair in range(args.pairs):
         order = list(binaries) if pair % 2 == 0 else list(reversed(binaries))
         for label in order:
-            result, metrics = scan(binaries[label], root, args.budget)
+            result, metrics = scan(binaries[label], root, args.budget, workers[label])
             if result != reference:
                 raise RuntimeError(f"{label} pair {pair + 1} differs from baseline: {result!r} != {reference!r}")
             samples.append({"pair": pair + 1, "variant": label, **metrics})
@@ -83,7 +88,7 @@ def main():
                           "entries_per_second": args.entries / median,
                           "peak_rss_kib": max(sample["peak_rss_kib"] for sample in group)}
     print(json.dumps({"root": str(root), "expected_entries": args.entries, "budget": args.budget,
-                      "baseline_stdout": reference[1].decode(), "baseline_stderr": reference[2].decode(),
+                      "workers": workers, "baseline_stdout": reference[1].decode(), "baseline_stderr": reference[2].decode(),
                       "baseline_exit": reference[0], "summary": summary, "samples": samples}, indent=2))
 
 

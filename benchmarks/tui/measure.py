@@ -191,6 +191,8 @@ class Measurement:
         else:
             self.fixture.root_directory.view("Allocated", "Name", "", "All entries")
         flags = ["-index-budget", args.budget] if args.budget else []
+        if args.scan_workers is not None:
+            flags.extend(("-scan-workers", args.scan_workers))
         self.terminal = Terminal(args.binary, [*flags, args.root])
         self.results = []
         self.final_screen = ""
@@ -233,12 +235,13 @@ class Measurement:
         notice = f"Sort: {order}   Filter: {filter_name}"
         if search:
             notice += f"   Search: {search}"
-        capacity = PAGE_ROWS - (status == "Partial")
+        stop = {"Partial": "session index memory limit reached", "Cancelled": "context canceled"}.get(status)
+        capacity = PAGE_ROWS - (stop is not None)
         storage = TABLE_START + capacity
         index = INDEX.fullmatch(lines[storage])
         if index is None or index.groups() != (human(self.fixture.reserved_bytes(observed)), human(self.fixture.budget)):
             return False
-        if status == "Partial" and lines[storage + 1].rstrip() != "session index memory limit reached":
+        if stop is not None and lines[storage + 1].rstrip() != stop:
             return False
         table = [line[:TABLE_WIDTH] for line in lines[TABLE_START:storage]]
         if expected_total == 0:
@@ -297,6 +300,7 @@ class Measurement:
         self.results.append({
             "action": name, "start_status": before, "end_status": t.scan_status(),
             "before_entries": count, "latency_ms": elapsed, "matched": ok,
+            "after_entries": self.count(),
             "selected_before": selected, "selected_after": self.selected(),
             "breadcrumb_after": t.lines[2].rstrip(), "order_after": t.lines[-2].rstrip(),
             "metric_after": t.lines[5][:TABLE_WIDTH].rstrip(),
@@ -363,6 +367,18 @@ class Measurement:
         self.wait(lambda: t.scan_status() == final and self.selected() is not None
                   and self.frame(self.args.root, self.selected(), current, "Name"))
         self.interactions(current, final, pairs=20)
+
+    def cancellation_case(self):
+        t = self.terminal
+        root = self.args.root
+        self.start()
+        self.name_order()
+        self.wait(lambda: t.scan_status() != "Scanning" or (
+            self.count() >= self.args.cancel_after and self.selected() is not None
+            and self.frame(root, self.selected(), "Allocated", "Name")))
+        assert t.scan_status() == "Scanning", "scan completed before the cancellation sample"
+        self.action("cancel", b"c", lambda: t.scan_status() == "Cancelled" and self.selected() is not None
+                    and self.frame(root, self.selected(), "Allocated", "Name"))
 
     def deep_windows(self, directory, allocated, sparse, status):
         t = self.terminal
@@ -462,7 +478,9 @@ class Measurement:
     def run(self):
         t = self.terminal
         try:
-            if self.args.markers:
+            if self.args.cancel_after:
+                self.cancellation_case()
+            elif self.args.markers:
                 self.navigation_case()
             else:
                 self.selection_case()
@@ -493,10 +511,11 @@ class Measurement:
             "environment": {"kernel": platform.release(), "platform": platform.machine(),
                             "pty": [WIDTH, HEIGHT], "term": "xterm-256color"},
             "fixture": str(self.args.root), "budget_bytes": self.args.budget,
-            "binary": str(self.args.binary), "phase": self.args.phase,
+            "binary": str(self.args.binary), "phase": self.args.phase, "scan_workers": self.args.scan_workers,
             "summary": summary, "samples": self.results,
             "memory": self.terminal.res,
             "peak_rss_kib": max((row["VmHWM"] for row in self.terminal.res), default=None),
+            "peak_sampled_fds": max((row["FDs"] for row in self.terminal.res), default=None),
             "final_screen": self.final_screen,
             "index_display": next((match.groups() for line in self.final_screen.splitlines()
                                    if (match := INDEX.match(line))), None),
@@ -513,12 +532,16 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--budget", type=int, default=0)
+    parser.add_argument("--scan-workers", type=int, choices=range(1, 17), metavar="N")
+    parser.add_argument("--cancel-after", type=int, metavar="ENTRIES", help="Time cancellation at this scan count")
     parser.add_argument("--markers", type=Path, help="Run opening and reopening against the nested fixture")
     parser.add_argument("--phase", choices=("active", "complete"), default="active")
     parser.add_argument("--min-active-entries", type=int, default=400_000)
     parser.add_argument("--deep", choices=("end", "metric", "windows"), help="Probe a rank outside the initial page")
     parser.add_argument("--window-samples", type=int, default=6)
     args = parser.parse_args()
+    if args.cancel_after is not None and (args.cancel_after < 2 or args.markers or args.budget):
+        parser.error("cancellation requires a count above one and an unmarked fixture without a budget override")
     args.root, args.binary = args.root.absolute(), args.binary.absolute()
     Measurement(args).run()
 

@@ -38,13 +38,14 @@ class FrameTests(unittest.TestCase):
         self.lines[-2] = f"{notice}   {rank}/{total}" if total else notice
         for i in range(PAGE_ROWS):
             self.lines[TABLE_START + i] = ""
-        partial = self.controller.terminal.scan_status() == "Partial"
-        storage = TABLE_START + PAGE_ROWS - partial
+        status = self.controller.terminal.scan_status()
+        stop = {"Partial": "session index memory limit reached", "Cancelled": "context canceled"}.get(status)
+        storage = TABLE_START + PAGE_ROWS - (stop is not None)
         fixture = self.controller.fixture
         reserved = fixture.reserved_bytes(self.controller.count())
         self.lines[storage] = f"Index {human(reserved)} / {human(fixture.budget)}"
-        if partial:
-            self.lines[storage + 1] = "session index memory limit reached"
+        if stop is not None:
+            self.lines[storage + 1] = stop
         if not total:
             self.lines[TABLE_START] = "  No matching entries"
             return
@@ -77,6 +78,16 @@ class FrameTests(unittest.TestCase):
         self.assertFalse(self.frame())
         self.populate(31, PAGE_ROWS - 1)
         self.lines[4] = "32 entries  ·  0 issues  ·  0 skipped mounts"
+        self.assertFalse(self.frame())
+
+    def test_cancelled_viewport_validates_the_observed_prefix(self):
+        self.controller.terminal.scan_status = lambda: "Cancelled"
+        self.lines[4] = "33 entries  ·  0 issues  ·  0 skipped mounts"
+        self.populate(32, PAGE_ROWS - 1)
+        self.assertTrue(self.frame())
+        self.lines[TABLE_START + PAGE_ROWS] = "session index memory limit reached"
+        self.assertFalse(self.frame())
+        self.populate(770, PAGE_ROWS - 1)
         self.assertFalse(self.frame())
 
     def test_rejects_missing_rows_and_gaps(self):

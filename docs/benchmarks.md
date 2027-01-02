@@ -477,3 +477,44 @@ and Windows-backed WSL mounts remain unmeasured for this stage.
 
 With network access to `vuln.go.dev`, `govulncheck ./...` completed for
 this stage and reported no vulnerabilities.
+
+## Within-directory observation pool
+
+Use `-scan-workers N` in both Diskanner commands. One worker follows the
+sequential path. Keep binaries, fixtures, CPU affinity and `GOMAXPROCS`
+fixed for the comparison. The Linux summary controller alternates the
+order inside each pair and checks complete output and exit-status parity.
+The PTY controller independently verifies each rendered frame. It samples
+process descriptors approximately every 20 ms during output handling, so
+the largest sample is a lower bound on the true peak.
+
+```sh
+go build -buildvcs=false -o "$work/pool" ./cmd/diskanner
+go build -buildvcs=false -o "$work/pool-tui" ./cmd/diskanner-tui
+for workers in 2 4 8 16; do
+  GOMAXPROCS=4 taskset -c 2-5 python3 benchmarks/scan/compare.py \
+    --baseline "$work/pool" --candidate "$work/pool" \
+    --baseline-workers 1 --candidate-workers "$workers" \
+    --root "$work/nested/wide" --entries 1000001 --pairs 10 \
+    > "$work/flat-w$workers.json"
+done
+DISKANNER_SCAN_WORKERS=4 GOMAXPROCS=4 taskset -c 2-5 go test ./internal/scan \
+  -run '^$' -bench '^BenchmarkScan/' -benchmem -benchtime=3x
+
+for workers in 1 2 4 8 16; do
+  taskset -c 2-5 "$work/venv/bin/python" benchmarks/tui/measure.py \
+    --binary "$work/pool-tui" --root "$work/nested/wide" \
+    --scan-workers "$workers" --output "$work/pty-w$workers.json"
+  taskset -c 2-5 "$work/venv/bin/python" benchmarks/tui/measure.py \
+    --binary "$work/pool-tui" --root "$work/nested/wide" \
+    --scan-workers "$workers" --cancel-after 200000 --output "$work/cancel-w$workers.json"
+done
+```
+
+Adjust the CPU list to the host. Use the unmarked fixtures and the Python
+environment from the interactive measurement procedure. The Go benchmark
+checks the final root record, counts and logical index reservation against
+a sequential prime on the same fixture. Cancellation is measured from the
+key write to the first independently verified `Cancelled` frame. The
+report includes the observed prefix on both sides of the action, since a
+periodic screen refresh can lag the accepted-entry count in the scanner.
