@@ -19,15 +19,14 @@ type observation struct {
 }
 
 type observationTask struct {
-	parent  int
-	names   [2]string
-	results [2]*observation
+	parent int
+	name   string
+	result *observation
 }
 
-// The coordinator is the only sender and owns the free list. Every name
-// has a result slot before its range is dispatched. Workers borrow one
-// directory descriptor until the group joins, then the coordinator owns
-// every successful node.
+// The coordinator is the only sender and owns the free list. Every job has
+// a result slot before dispatch. Workers borrow one directory descriptor
+// until the group joins, then the coordinator owns every successful node.
 type observationPool struct {
 	tasks    chan observationTask
 	workers  sync.WaitGroup
@@ -39,7 +38,7 @@ type observationPool struct {
 
 func newObservationPool(ctx context.Context, workers int, openChild func(int, string) (linuxfs.Node, error)) *observationPool {
 	p := &observationPool{
-		tasks: make(chan observationTask, workers),
+		tasks: make(chan observationTask, 2*workers),
 		slots: make([]observation, 2*workers),
 		free:  make([]*observation, 0, 2*workers),
 	}
@@ -49,16 +48,11 @@ func newObservationPool(ctx context.Context, workers int, openChild func(int, st
 	for range workers {
 		p.workers.Go(func() {
 			for task := range p.tasks {
-				for i, result := range task.results {
-					if result == nil {
-						break
-					}
-					if err := ctx.Err(); err != nil {
-						result.err = err
-					} else {
-						node, err := openChild(task.parent, task.names[i])
-						*result = observation{node: node, err: err, open: err == nil}
-					}
+				if err := ctx.Err(); err != nil {
+					task.result.err = err
+				} else {
+					node, err := openChild(task.parent, task.name)
+					*task.result = observation{node: node, err: err, open: err == nil}
 				}
 				p.group.Done()
 			}
@@ -79,20 +73,9 @@ func (p *observationPool) observe(parent int, names []string, results []*observa
 	start := len(p.free) - count
 	results = append(results, p.free[start:]...)
 	p.free = p.free[:start]
-	// Keep one range per worker when there are enough names. The queue
-	// fits every range even if all workers are already inside an open.
-	tasks := min(count, cap(p.tasks))
-	pairs := count - tasks
-	p.group.Add(tasks)
-	for i := 0; i < count; i++ {
-		task := observationTask{parent: parent, names: [2]string{names[i]}, results: [2]*observation{results[i]}}
-		if pairs > 0 {
-			i++
-			task.names[1] = names[i]
-			task.results[1] = results[i]
-			pairs--
-		}
-		p.tasks <- task
+	p.group.Add(count)
+	for i, result := range results {
+		p.tasks <- observationTask{parent: parent, name: names[i], result: result}
 	}
 	// Joining before admission keeps all filesystem work in the active
 	// directory and keeps the parent descriptor alive for every borrower.
