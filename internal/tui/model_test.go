@@ -51,19 +51,24 @@ func TestExplorerInputAndPanels(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "nested")
 	must(t, os.Mkdir(dir, 0700))
-	must(t, os.WriteFile(filepath.Join(root, "file\x1b\n"), []byte("abc"), 0600))
+	must(t, os.WriteFile(filepath.Join(root, "raw\x1b\n"), []byte("abc"), 0600))
 	must(t, os.WriteFile(filepath.Join(dir, "inside"), []byte("abc"), 0600))
 	m := scanFixture(t, root)
 	m.Update(tea.WindowSizeMsg{Width: 124, Height: 25})
-	requireView(t, m, "Inspector", "nested/", `file\x1b\n`, "Allocated contribution")
-	if strings.Contains(m.View().Content, "file\x1b\n") {
+	requireView(t, m, "Inspector", "nested/", `raw\x1b\n`, "Allocated contribution")
+	if strings.Contains(m.View().Content, "raw\x1b\n") {
 		t.Fatal("raw control characters reached the view")
 	}
+	// Name order keeps the directory above the file regardless of allocated sizes.
+	drive(m, press(m, 's'))
+	drive(m, press(m, 's'))
+	requireView(t, m, "Sort: Name")
 	m.nav.Select(m.list, m.list.Len()-1, m.visibleRows())
 	drive(m, press(m, 'k'))
 	if row := m.list.Page(m.nav.Position().Cursor, 1)[0]; row.Name != "nested" {
 		t.Fatal("Vim movement did not select the directory")
 	}
+	drive(m, press(m, 's'))
 	drive(m, press(m, tea.KeyEnter))
 	if m.nav.Directory == store.Root {
 		t.Fatal("Enter did not open the directory")
