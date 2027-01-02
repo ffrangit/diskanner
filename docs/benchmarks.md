@@ -606,3 +606,284 @@ cross-window Page Up and Page Down, and a metric change with a distant
 anchor, without timeouts. The throughput and interaction results apply
 to warm WSL 2 ext4. Cold caches, native Linux, HDDs and Windows-backed WSL
 mounts remain unmeasured for this pool.
+
+## Observation pool diagnosis at `a07c480`
+
+The reference host was the same WSL 2 ext4 setup described above. The
+investigation used Go 1.27.5, CPUs 2–5 and `GOMAXPROCS=4`. The one-P
+control used the same affinity. The separate group-annotation runs
+used CPUs 8–11. The fixtures were the 100,001-entry flat directory and
+Tree64x64 from the preceding baselines. A separate reader experiment
+used the flat million-entry fixture. The index budget was 256 MiB.
+Runs used warm caches and unchanged fixtures.
+
+### Normal scans
+
+The summary controller primed each variant and alternated within each
+pair. Every timed summary matched its sequential reference byte for
+byte. CPU times are separate medians of the process user and system
+counters. Speedup is the median of the individual `1 / pool` wall-time
+ratios, with the observed range. Settings with larger groups and the
+two-worker regression were sampled. The earlier worker matrix was
+reused for the other settings.
+
+| Fixture and workers | Pairs | Median wall, reference → pool | Median user CPU | Median system CPU | Paired speedup (range) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flat, 1 → 2 | 6 | 0.594 → 1.525 s | 0.163 → 0.457 s | 0.459 → 1.578 s | 0.383× (0.349–0.426) |
+| Flat, 1 → 16 | 6 | 0.569 → 0.706 s | 0.130 → 0.327 s | 0.466 → 0.910 s | 0.819× (0.765–0.827) |
+| Tree64x64, 1 → 2 | 8 | 51.7 → 86.2 ms | 9.5 → 32.2 ms | 45.4 → 76.9 ms | 0.605× (0.528–0.621) |
+| Flat, 1 → 2, one P | 6 | 1.045 → 1.140 s | 0.292 → 0.341 s | 0.855 → 0.806 s | 0.918× (0.642–0.999) |
+
+Restricting Go to one P shrank the two-worker penalty and the excess
+system CPU in the corresponding paired comparison. The one-P control
+also changed the sequential baseline. It serializes ordinary Go
+execution and can still overlap syscalls. The combination of results
+supports a scheduling and synchronization cost without attributing, or
+quantifying, a specific kernel contention mechanism.
+
+### CPU and filesystem costs
+
+The CPU profiles contain five flat scans each, without execution
+tracing. These are selected stack costs. Inclusive rows may overlap.
+CPU samples are accumulated process time and have 10 ms granularity.
+
+| Sampled stack | 1 worker | 2 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| Total sampled CPU | 7.49 s | 15.25 s | 7.78 s |
+| `openat2` | 4.01 s (54%) | 3.39 s (22%) | 2.48 s (32%) |
+| `statx` | 1.41 s (19%) | 1.56 s (10%) | 1.13 s (15%) |
+| Child and pinned-node `unix.Close` path | 1.17 s (16%) | 1.15 s (8%) | 0.98 s (13%) |
+| `Readdirnames` | 0.54 s (7%) | 0.49 s (3%) | 0.38 s (5%) |
+| Runtime `futex`, self | 0.03 s (<1%) | 6.25 s (41%) | 1.67 s (21%) |
+| Runtime scheduler `schedule` | 0.02 s (<1%) | 4.95 s (32%) | 1.42 s (18%) |
+| Channel send `chansend1` | <0.01 s | 1.89 s (12%) | 0.42 s (5%) |
+| Index admission `admission.accept` | 0.05 s (<1%) | 0.24 s (2%) | 0.17 s (2%) |
+
+The sequential path spends most of its CPU at filesystem syscall
+stacks. The pool adds observable scheduling and synchronization costs.
+At two workers, 5.09 of the 6.25 sampled seconds in `futex` appeared
+under `futexwakeup`. This locates a cost in Go runtime wakeups. It
+provides no attribution to a kernel filesystem lock. An isolated
+no-I/O benchmark using the current dispatch loop measured medians of
+8.68 ns/entry for direct calls and 427/442 ns/entry at 2/16 workers
+across five repetitions, with zero measured allocations per operation.
+An operation covers 4,096 names. The synthetic costs are independent
+of the CLI measurements and should be interpreted in their own workload.
+
+The following single-scan traces used the unmodified engine. Each cell
+shows syscall count and p50/p95 elapsed microseconds from the Go
+syscall-state transitions. The measurement can include scheduling
+delays. Counts cover the scanner and pool goroutines inside the test
+region. The pool preflight adds a read of `/proc/self/fd`.
+
+| Call | 1 worker | 2 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| `openat2` | 100,000 · 3.84/7.74 µs | 100,000 · 4.48/10.43 µs | 100,000 · 3.78/8.32 µs |
+| `statx` | 100,001 · 1.98/3.52 µs | 100,001 · 2.24/3.84 µs | 100,001 · 1.92/3.39 µs |
+| `close` | 100,002 · 1.92/3.39 µs | 100,003 · 2.11/4.03 µs | 100,003 · 1.73/3.33 µs |
+| `getdents64` | 393 · 167/327 µs | 395 · 163/276 µs | 395 · 134/238 µs |
+| `openat` | 2 | 3 | 3 |
+
+The summed `openat2` elapsed times were 551/593/464 ms. Peak
+simultaneous calls were 1/2/4. A second trace pair in reverse order had
+`openat2` p95 of 5.89 → 9.54 µs and sums of 461 → 568 ms.
+Both trace pairs show a longer syscall tail at two workers with the
+same child call count. The change in elapsed syscall time is much
+smaller than the change in coordinator wait. Elapsed syscall times can
+overlap and cannot resolve host and guest kernel effects.
+
+### Coordinator, workers and readers
+
+In the same plain traces the coordinator was blocked in the group join
+for 1.505 of 2.612 s at two workers (25,000 joins) and 0.513 of 1.055 s
+at sixteen (3,125 joins). The worker goroutines spent respectively
+2.40 and 10.07 aggregate seconds blocked on receive and 1.58 and 5.87 s
+runnable while awaiting execution. The receive figures represent about
+46% and 60% of the respective worker-time envelopes, using scan elapsed
+time multiplied by worker count. Work counts across workers were
+49,993–50,007 at two and 5,990–6,532 at sixteen. Work was distributed
+across workers, with substantial time spent outside the observation
+calls. Aggregate goroutine time and coordinator wall time have
+different denominators.
+
+Separate annotated traces add group size and first-ready events. The
+flat fixture used groups of four and 32. With two workers, Tree64x64
+used 512 groups of two, 336 of three and 272 of four. Only 3,120 of
+4,160 child observations used the pool. With sixteen workers the tree
+used 414 groups, only six of which reached 32 names. Result slots held
+by the ancestors and directory-batch boundaries both affect group
+size. On the flat fixture the first DFS result became ready a median
+3.4 µs before the join ended at two workers (p95 66 µs), and 52 µs
+before it ended at sixteen (p95 122 µs). This is an opportunity window
+for earlier same-directory work. The time overlaps observation,
+scheduling and wakeups, and cannot be counted as recoverable wall time.
+
+The reader test used a live index even in the idle control, with one
+instrumented run per cell. The cold case used a 128-row exact Name
+window every 250 ms, bypassing reuse of the previous projection.
+Writer waits appeared in the block profile at `Live.begin`. The same
+contention appeared at the reader's `Live.Read` unlock in the mutex
+profile. With no reader, both settings had no recorded wait at
+`Live.begin`. The summary CLI reproduces the slowdown without the
+live index lock.
+
+| Cold reader | Active queries | Total / max query time | Writer wait at `Live.begin` | Writer wait as share of run |
+| --- | ---: | ---: | ---: | ---: |
+| 1 worker | 78 | 1.345 s / 35.4 ms | 1.338 s | 6.8% |
+| 2 workers | 131 | 2.744 s / 66.5 ms | 2.720 s | 8.3% |
+
+The active run wall times were 19.66 and 32.84 s. Idle controls took
+42.14 and 37.60 s. The large unpaired variation precludes using those
+wall times to estimate reader-induced slowdown or comparing the two
+worker counts as an interaction benchmark. The lock profiles show the
+writer blocking behind an exact reader on this workload. They do not
+measure PTY interaction latency.
+
+### Next experiment and acceptance criteria
+
+1. **Batch dispatch.** High expected impact on handoff cost, low to
+   moderate complexity and risk. Keep the existing group, reserve all
+   its slots as today, and dispatch contiguous ranges of at most two
+   names. Keep at least `min(workers, group size)` independent ranges
+   so small groups can still use the available workers. Each worker
+   checks cancellation per name, fills that name's existing result
+   slot, and signals completion once per range. The
+   coordinator joins before admitting in the current DFS order. With no
+   additional tasks queued, the flat fixture should generate 50,000
+   sends and completion signals instead of 100,000. Check this against
+   the current pool in a separate change.
+2. **Shorten the group barrier.** The first-ready traces show a
+   potential opportunity, especially at sixteen workers. Admit a ready
+   leaf prefix only if batching leaves material wait. The stronger
+   coupling between admission and in-flight work increases complexity
+   and risk. A directory descent still requires explicit handling of
+   parent borrowers, pending slots and descriptor pressure. Measure
+   slow-first and slow-last results before evaluating this change.
+3. **Reduce redundant filesystem work.** The warm flat fixture shows
+   one mount-safe open, one pinned metadata read and one close per
+   child. There is no demonstrated duplicate leaf call to remove. A
+   later experiment could try reusing a safely opened directory for
+   enumeration and admission and count whether it saves an extra
+   directory open. This has low upside on the flat fixture and a high
+   correctness burden under replacement, unreadable directories,
+   symlinks and same-device mounts. Earlier release of leaf pins
+   targets descriptor lifetime while keeping the same syscall count.
+   Keep mount-boundary checks, raw names and pinned identity.
+4. **Measure live-index readers separately.** Cold exact windows can
+   block the writer. Reader work is independent of the CLI regression
+   and the dispatch change. A change to index locking or query
+   projection requires paired evidence on active UI workloads.
+
+For a batching prototype, require the expected drop in scheduler
+events per name and no per-entry allocation. Run at least ten
+alternating pairs on Flat and Tree64x64, comparing identical worker
+counts before and after. As experimental gates, target at least 15%
+better median throughput for the two-worker flat scan, a paired 95%
+interval supporting a gain, and no greater than 3% throughput loss in
+the one-worker default or in a secondary workload. Recheck at sixteen
+workers and with native Linux before drawing platform-wide conclusions.
+A gain over the current pool is a separate result from a gain over the
+sequential scanner.
+
+Require exact coverage, deterministic DFS and hard-link ownership,
+including full scans and the low-budget prefix. Exercise out-of-order
+completion, uneven ranges, saturation, cancellation during a range,
+low descriptor limits and `EMFILE` replay, symlink and mount cases,
+and mixed filesystem failures. Run race and shuffled tests. Retain
+the existing `2 * workers` slot bound, verify descriptor release and
+compare peak RSS, allocations and cancellation against the current
+pool. Use the verified PTY workloads for both scan states. Preserve
+p95 interaction below 100 ms with coherent frames and unchanged
+cancellation behavior. One worker remains the default.
+
+### Reproduction
+
+Reuse the fixtures above. `FLAT`, `TREE` and `WIDE` are their absolute
+paths (100,000 regular files, Tree64x64, and one million regular files).
+Use the existing `benchmarks/tui/fixtures.py create` command to build a
+new million-entry fixture when needed. The flat fixture contains
+`f0000000` through `f0099999`. Tree64x64 contains `d0000` through
+`d0063`, with `f000000` through `f000063` in every directory. Create
+empty files in index order on the same filesystem if either fixture
+needs to be rebuilt. Use a temporary results directory outside the
+repository. These commands use the current diagnostic tests and the
+production engine from `a07c480`.
+
+```sh
+work=$(mktemp -d)
+export GOMAXPROCS=4
+go build -buildvcs=false -o "$work/summary" ./cmd/diskanner
+go test -c -o "$work/scan.test" ./internal/scan
+go test -c -o "$work/app.test" ./internal/app
+
+# Normal runs first, on a quiet host.
+for workers in 2 16; do
+  taskset -c 2-5 python3 benchmarks/scan/compare.py \
+    --baseline "$work/summary" --candidate "$work/summary" \
+    --baseline-workers 1 --candidate-workers "$workers" \
+    --root "$FLAT" --entries 100001 --pairs 6 > "$work/normal-w$workers.json"
+done
+taskset -c 2-5 python3 benchmarks/scan/compare.py \
+  --baseline "$work/summary" --candidate "$work/summary" --baseline-workers 1 \
+  --candidate-workers 2 --root "$TREE" --entries 4161 --pairs 8 > "$work/tree.json"
+GOMAXPROCS=1 taskset -c 2-5 python3 benchmarks/scan/compare.py \
+  --baseline "$work/summary" --candidate "$work/summary" --baseline-workers 1 \
+  --candidate-workers 2 --root "$FLAT" --entries 100001 --pairs 6 > "$work/one-p.json"
+
+# Independent CPU and execution-trace runs.
+export DISKANNER_SCAN_DIAG_ROOT="$FLAT" DISKANNER_SCAN_DIAG_ENTRIES=100001
+for workers in 1 2 16; do
+  export DISKANNER_SCAN_WORKERS="$workers"
+  DISKANNER_SCAN_DIAG_REPETITIONS=5 taskset -c 2-5 "$work/scan.test" \
+    -test.run='^TestPreparedScanDiagnostics$' -test.cpuprofile="$work/cpu-w$workers.pprof"
+  taskset -c 2-5 "$work/scan.test" -test.run='^TestPreparedScanDiagnostics$' \
+    -test.trace="$work/w$workers.trace"
+  go tool pprof -top -cum -nodefraction=0 "$work/cpu-w$workers.pprof"
+  go tool trace -d=parsed "$work/w$workers.trace" | \
+    python3 benchmarks/scan/trace_diagnostics.py > "$work/trace-w$workers.json"
+  go tool trace -pprof=sync "$work/w$workers.trace" > "$work/sync-w$workers.pprof"
+  go tool pprof -top "$work/sync-w$workers.pprof"
+done
+# To repeat the plain trace control, rerun only the trace at 2 then 1 workers.
+taskset -c 2-5 "$work/scan.test" -test.run='^$' \
+  -test.bench='^BenchmarkObservationDispatch$' -test.benchtime=350ms \
+  -test.count=5 -test.benchmem
+
+# Optional group annotation. The overlay is compiled separately.
+overlay=$(python3 benchmarks/scan/trace_diagnostics.py --overlay "$work/overlay")
+go test -overlay "$overlay" -c -o "$work/annotated.test" ./internal/scan
+for root in "$FLAT" "$TREE"; do
+  entries=4161
+  [ "$root" != "$FLAT" ] || entries=100001
+  for workers in 2 16; do
+    DISKANNER_SCAN_DIAG_ROOT="$root" DISKANNER_SCAN_DIAG_ENTRIES="$entries" \
+      DISKANNER_SCAN_WORKERS="$workers" taskset -c 8-11 "$work/annotated.test" \
+      -test.run='^TestPreparedScanDiagnostics$' -test.trace="$work/group-$entries-w$workers.trace"
+    go tool trace -d=parsed "$work/group-$entries-w$workers.trace" | \
+      python3 benchmarks/scan/trace_diagnostics.py > "$work/group-$entries-w$workers.json"
+  done
+done
+
+# Index reader attribution. Keep the profiles separate from normal timing.
+export DISKANNER_SCAN_DIAG_ROOT="$WIDE" DISKANNER_SCAN_DIAG_ENTRIES=1000001
+for workers in 1 2; do
+  for reader in idle cold; do
+    out="$work/live-w$workers-$reader"
+    DISKANNER_SCAN_WORKERS="$workers" DISKANNER_DIAG_READER="$reader" \
+      taskset -c 2-5 "$work/app.test" -test.run='^TestLiveReaderDiagnostics$' -test.v \
+      -test.blockprofile="$out-block.pprof" -test.blockprofilerate=1 \
+      -test.mutexprofile="$out-mutex.pprof" -test.mutexprofilefraction=1
+    go tool pprof -top -cum -nodefraction=0 "$out-block.pprof"
+    go tool pprof -top -cum -nodefraction=0 "$out-mutex.pprof"
+  done
+done
+```
+
+The trace analyzer reads the Go 1.27 parsed format and expects exactly
+one completed diagnostic scan per trace on a host with `openat2`.
+Keep profiling and trace analysis separate from normal runs. The
+profiles use the methods described in the [Go profiling
+documentation](https://pkg.go.dev/runtime/pprof#hdr-Types_of_profiles).
+The study did not have kernel tracing through `strace`, `perf` or eBPF.
+It cannot isolate VFS locks, host scheduling or physical I/O, and covers
+neither cold caches nor native Linux, HDDs or Windows-backed mounts.
