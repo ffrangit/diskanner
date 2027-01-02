@@ -1178,6 +1178,49 @@ cross-branch comparison stack. Require paired throughput evidence
 with a 95% interval supporting the claimed speedup, and no
 regression above 3% in secondary loads. If a result affects memory
 without a throughput gain, report both outcomes. These profiles
-and traces are attribution runs. Native Linux measurements are
-pending, and the WSL 2 results do not justify further concurrent
+and traces are attribution runs. Native Linux attribution runs
+remain pending. The WSL 2 results do not justify further concurrent
 architecture changes.
+
+## Initial sequential baseline on native Fedora BTRFS
+
+Recorded on 2027-01-02 at `0600ca9` on an ASUS TUF Gaming A15 running
+Fedora Linux 45, kernel `7.3.11-300.fc45.x86_64`, with an AMD Ryzen 7
+7445HS, 12 visible logical CPUs and 7.0 GiB RAM. The fixtures used
+the home BTRFS subvolume on a LUKS2-encrypted NVMe SSD with
+`compress=zstd:1`.
+The laptop was on battery with the `quiet` platform profile and the
+`powersave` CPU governor. The toolchain was `go1.27.5-X:nodwarf5`
+for linux/amd64.
+
+The versioned `BenchmarkScan` ran the four short workloads serially
+with warm filesystem caches, one scan worker, `GOMAXPROCS=1`, and
+the default 256 MiB logical index budget. Each timed scan validated
+its root entry, entry count, issue and skipped-mount counts, and
+index reservation against the sequential reference. The table shows
+medians of three repetitions and the range of their per-operation
+times.
+
+| Workload | Entries | Median ms/op | Range ms/op | Entries/s | B/op | Allocations/op | Logical index B/entry |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide4096 | 4,097 | 40.709 | 33.686–41.209 | 100,642 | 647,904 | 12,595 | 98.00 |
+| Tree64x64 | 4,161 | 44.330 | 43.522–47.033 | 93,863 | 655,257 | 13,242 | 96.57 |
+| Depth96 | 97 | 3.653 | 3.652–3.678 | 26,557 | 27,916 | 685 | 118.2 |
+| Links4096 | 4,098 | 39.686 | 35.809–42.342 | 103,260 | 648,129 | 12,600 | 98.00 |
+
+Set `TMPDIR` to a writable parent on BTRFS. On this host `/tmp`
+is tmpfs.
+
+```sh
+TMPDIR=/path/to/temporary-parent-on-btrfs GOMAXPROCS=1 DISKANNER_SCAN_WORKERS=1 \
+  go test ./internal/scan -run '^$' \
+  -bench '^BenchmarkScan/(Wide4096|Tree64x64|Depth96|Links4096)$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
+`B/op` measures cumulative allocations per scan. Logical index
+bytes report the index reservation. Peak RSS, cold-cache scans and
+the million-entry workloads were outside this measurement. Use this
+baseline for native Fedora/BTRFS follow-ups under the same conditions.
+The historical WSL 2/ext4 results used a different environment and
+are unsuitable for direct performance comparisons.
