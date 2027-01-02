@@ -1,12 +1,41 @@
-"""Frame acceptance tests for the PTY benchmark."""
+"""Frame acceptance tests for the PTY benchmark and the explorer."""
 
+from contextlib import redirect_stdout
+from io import StringIO
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from measure import HEIGHT, PAGE_ROWS, TABLE_START, TABLE_WIDTH, Measurement, human
 from oracle import Directory, Fixture, flat_index_bytes
+
+
+class ExplorerTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("DISKANNER_TEST_TUI"), "set DISKANNER_TEST_TUI to a built explorer")
+    def test_two_worker_scan_with_uneven_names(self):
+        with TemporaryDirectory() as work:
+            root = Path(work) / "uneven"
+            root.mkdir()
+            files = 133
+            for i in range(files):
+                (root / f"f{i:07d}").touch()
+            positions = [0] * files
+            for position, name in enumerate(os.listdir(root), 1):
+                positions[int(name[1:])] = position
+            fixture = Fixture(root, Directory(positions))
+            args = SimpleNamespace(binary=Path(os.environ["DISKANNER_TEST_TUI"]).resolve(),
+                                   root=root, budget=0, markers=None, scan_workers=2, phase="complete",
+                                   cancel_after=None, output=Path(work) / "report.json")
+            with patch("measure.reference_fixture", return_value=fixture):
+                controller = Measurement(args)
+            with redirect_stdout(StringIO()):
+                controller.run()
+            self.assertEqual(controller.count(controller.final_screen.splitlines()), files + 1)
+            self.assertEqual({sample["action"] for sample in controller.results}, {"metric", "selection"})
+            self.assertTrue(all(sample["matched"] for sample in controller.results))
 
 
 class FrameTests(unittest.TestCase):

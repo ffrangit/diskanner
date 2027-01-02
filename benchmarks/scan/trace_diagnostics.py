@@ -58,6 +58,7 @@ def summarize(lines):
     syscalls = defaultdict(list)
     states = defaultdict(list)
     groups = Counter()
+    handoffs = Counter()
     join = []
     prefix_wait = []
     first_ready = None
@@ -80,6 +81,10 @@ def summarize(lines):
                 first_ready = None
             if 'Category="observation-first-ready"' in detail:
                 first_ready = timestamp
+            if 'Category="observation-send"' in detail:
+                handoffs["send"] += 1
+            if 'Category="observation-done"' in detail:
+                handoffs["done"] += 1
         if event == "RegionEnd" and detail.endswith('Type="observation-join"') and first_ready is not None:
             prefix_wait.append(timestamp - first_ready)
         if event == "RegionBegin" and detail.endswith('Type="observation-join"'):
@@ -122,6 +127,8 @@ def summarize(lines):
         raise ValueError("expected a complete scan region with openat2 transitions")
     if groups and groups.total() != len(join):
         raise ValueError("expected one join for each observation group")
+    if handoffs["send"] != handoffs["done"]:
+        raise ValueError("expected one completion per dispatched task")
     return {
         "scan_ms": round((end - started) / 1e6, 3),
         "syscalls": {label: durations(values) for label, values in sorted(syscalls.items()) if values},
@@ -129,6 +136,7 @@ def summarize(lines):
         "openat2_by_worker": list(workers.values()),
         "peak_openat2_in_flight": peak_opens_in_flight,
         "group_sizes": dict(sorted(groups.items())),
+        "task_handoffs": dict(handoffs),
         "join_region": durations(join) if join else None,
         "first_ready_to_join_end": durations(prefix_wait) if prefix_wait else None,
     }
@@ -138,19 +146,30 @@ def overlay(destination):
     """Build an overlay for a separate trace run with lightweight group markers."""
     original = Path(__file__).resolve().parents[2] / "internal/scan/observe_linux.go"
     source = original.read_text()
+    ranged = "for i, result := range task.results" in source
+    add = "p.group.Add(tasks)" if ranged else "p.group.Add(count)"
+    send = 'trace.Log(p.ctx, "observation-send", "")'
+    ready = 'trace.Log(ctx, "observation-first-ready", "")'
+    done = 'trace.Log(ctx, "observation-done", "")'
     replacements = {
         '"os"': '"os"\n\t"runtime/trace"',
         "type observationTask struct {": "type observationTask struct {\n\tfirst bool",
         "type observationPool struct {": "type observationPool struct {\n\tctx context.Context",
         "p := &observationPool{": "p := &observationPool{\n\t\tctx: ctx,",
-        "p.group.Done()": """if task.first {
-                    trace.Log(ctx, "observation-first-ready", "")
-                }
-                p.group.Done()""",
-        "p.group.Add(count)": 'trace.Logf(p.ctx, "observation-group-size", "%d", count)\n\tp.group.Add(count)',
-        "observationTask{parent:": "observationTask{first: i == 0, parent:",
+        "p.group.Done()": f'{done}\n\t\t\t\tp.group.Done()',
+        add: f'trace.Logf(p.ctx, "observation-group-size", "%d", count)\n\t{add}',
         "p.group.Wait()": 'joined := trace.StartRegion(p.ctx, "observation-join")\n\tp.group.Wait()\n\tjoined.End()',
     }
+    if ranged:
+        entry_end = "*result = observation{node: node, err: err, open: err == nil}\n\t\t\t\t\t}"
+        replacements[entry_end] = f"{entry_end}\n\t\t\t\t\tif task.first && i == 0 {{ {ready} }}"
+        replacements["task := observationTask{parent:"] = "task := observationTask{first: i == 0, parent:"
+        replacements["p.tasks <- task"] = f"{send}\n\t\tp.tasks <- task"
+    else:
+        replacements["p.group.Done()"] = f'if task.first {{ {ready} }}\n\t\t\t\t{replacements["p.group.Done()"]}'
+        replacements["p.tasks <- observationTask{parent:"] = (
+            f"{send}\n\t\tp.tasks <- observationTask{{first: i == 0, parent:"
+        )
     for old, new in replacements.items():
         if source.count(old) != 1:
             raise ValueError(f"expected one occurrence of {old!r} in {original}")
