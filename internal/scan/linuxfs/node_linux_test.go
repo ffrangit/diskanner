@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -57,7 +59,8 @@ func TestMountBoundaries(t *testing.T) {
 		t.Skip("requires a distinct proc mount with mount IDs")
 	}
 	for _, fallback := range []bool{false, true} {
-		b := Boundary{root: n.Metadata, useStatx: fallback}
+		b := NewBoundary(n.Metadata)
+		b.statxFallback.Store(fallback)
 		if child, err := b.Child(n.fd, "proc"); !errors.Is(err, unix.EXDEV) {
 			if err == nil {
 				child.Close()
@@ -65,25 +68,112 @@ func TestMountBoundaries(t *testing.T) {
 			t.Fatal(fallback, err)
 		}
 	}
-	b := Boundary{useStatx: true}
+	b := NewBoundary(Metadata{})
+	b.statxFallback.Store(true)
 	if _, err := b.Child(n.fd, "proc"); !errors.Is(err, ErrMountUnknown) {
 		t.Fatal(err)
 	}
 	// Force a different mount ID with the same underlying device.
-	b = Boundary{useStatx: true, root: n.Metadata}
-	b.root.Mount++
+	otherMount := n.Metadata
+	otherMount.Mount++
+	b = NewBoundary(otherMount)
+	b.statxFallback.Store(true)
 	if child, err := b.Child(n.fd, "."); !errors.Is(err, unix.EXDEV) {
 		if err == nil {
 			child.Close()
 		}
 		t.Fatal(err)
 	}
-	b.root = n.Metadata
+	b = NewBoundary(n.Metadata)
+	b.statxFallback.Store(true)
 	child, err := b.Child(n.fd, ".")
 	if err != nil {
 		t.Fatal(err)
 	}
 	child.Close()
+}
+
+func TestMountFallbackErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		fallback bool
+	}{
+		{unix.ENOSYS, true}, {unix.EINVAL, true}, {unix.EPERM, true},
+		{unix.EXDEV, false}, {unix.ENOENT, false}, {unix.EACCES, false}, {unix.EMFILE, false},
+	} {
+		b := NewBoundary(Metadata{})
+		if got := b.enableStatxFallback(tc.err); got != tc.fallback || b.statxFallback.Load() != tc.fallback {
+			t.Errorf("fallback for %v: got %v, want %v", tc.err, got, tc.fallback)
+		}
+	}
+}
+
+func TestConcurrentMountFallbackReleasesDescriptors(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "child"), []byte("observed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := Root(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if !n.HasMount {
+		t.Skip("requires a root with a statx mount ID")
+	}
+
+	b := NewBoundary(n.Metadata)
+	otherMount := n.Metadata
+	otherMount.Mount++
+	rejected := NewBoundary(otherMount)
+	rejected.enableStatxFallback(unix.ENOSYS)
+	var group sync.WaitGroup
+	start := make(chan struct{})
+	for worker := range 8 {
+		group.Go(func() {
+			<-start
+			for range 32 {
+				if worker%2 == 0 && !b.enableStatxFallback(unix.ENOSYS) {
+					t.Error("openat2 unavailability did not enable the fallback")
+					return
+				}
+				child, err := b.Child(n.fd, "child")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				child.Close()
+				child, err = rejected.Child(n.fd, "child")
+				if err == nil {
+					child.Close()
+				}
+				if !errors.Is(err, unix.EXDEV) {
+					t.Errorf("crossing: got %v, want EXDEV", err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	group.Wait()
+	if !b.statxFallback.Load() {
+		t.Fatal("fallback was not retained")
+	}
+
+	const fdRoot = "/proc/self/fd"
+	descriptors, err := os.ReadDir(fdRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, descriptor := range descriptors {
+		target, err := os.Readlink(filepath.Join(fdRoot, descriptor.Name()))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(target, root+"/") {
+			t.Errorf("child descriptor %s still open for %q", descriptor.Name(), target)
+		}
+	}
 }
 
 // Sandboxes and some hosts expose /tmp as a bind mount of the root device.
@@ -103,7 +193,8 @@ func TestRealSameDeviceMount(t *testing.T) {
 		t.Skip("requires /tmp on a separate mount of the root device")
 	}
 	for _, fallback := range []bool{false, true} {
-		b := Boundary{root: root.Metadata, useStatx: fallback}
+		b := NewBoundary(root.Metadata)
+		b.statxFallback.Store(fallback)
 		child, err := b.Child(root.fd, "tmp")
 		if err == nil {
 			child.Close()

@@ -424,3 +424,56 @@ GOMAXPROCS=1 go -C "$work/base" test ./internal/scan -run '^$' \
   -bench '^BenchmarkScan/(Wide4096|Tree64x64|Depth96|Links4096)$' \
   -benchmem -benchtime=5x -count=10
 ```
+
+A separate CPU profile of the warm `Wide4096` reference had 5.06 seconds
+of samples, including fixture setup and priming. The Linux syscall frame
+accounted for 88.9% of flat samples. Cumulative samples included 44.9% in
+`openat2`, 18.6% in `statx`, 18.8% in `close`, and 5.9% in `getdents`.
+The profile locates CPU cost on this workload. Blocked I/O time and
+live-reader contention require separate measurements.
+
+Ten alternating pairs of the small benchmarks compared the standalone
+admission refactor with `8a3f0b9`. The reference and refactor medians were
+29.199 and 27.474 ms for Wide4096, 29.362 and 29.861 ms for Tree64x64,
+2.181 and 1.700 ms for Depth96, and 26.490 and 26.805 ms for Links4096.
+The largest increase was 1.7%. Allocation counts matched for all four
+workloads.
+
+The synchronized fallback build matched the reference summary byte for
+byte on the large branched, flat, and 64 MiB budget fixtures. The budget
+run retained 697,216 entries with partial coverage. The following two-pair
+pilot used the same warm WSL 2 ext4 fixtures. Peak RSS is the maximum per
+process in the measured samples.
+
+| Workload | Baseline median | Candidate median | Baseline peak RSS | Candidate peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Branched | 14.519 s | 17.065 s | 115.5 MiB | 113.8 MiB |
+| Flat | 9.231 s | 6.822 s | 117.3 MiB | 118.0 MiB |
+| Flat, 64 MiB | 4.592 s | 4.483 s | 81.9 MiB | 81.5 MiB |
+
+One PTY run per binary on the branched fixture verified 387 and 233
+actions, respectively, without a timeout. Within one scan state, the
+highest per-action p95 was 14.3 ms for the reference and 16.6 ms for the
+candidate. The separate completion transitions took 56.9 ms and 9.0 ms.
+With a soft descriptor limit of 24, both summary binaries returned the
+same partial result for Depth96, with 20 accepted entries and one issue.
+
+The ten paired Go runs of the fallback build put the Tree64x64 and
+Depth96 medians 5.5% and 6.4% above their paired reference runs, with
+overlapping ranges. To check fixture and scheduling noise, the CLI
+replayed one immutable fixture per shape with affinity fixed to one CPU.
+Over twenty pairs per shape, Tree64x64 went from 33.799 to 34.612 ms and
+Depth96 from 24.053 to 24.120 ms, including process startup. The
+same-binary controls showed overlapping ranges and a 6.4% median
+difference on Depth96. These short CLI runs and the Go microbenchmarks
+measure different boundaries.
+
+Four additional pairs on the same million-entry branched fixture used
+CPU affinity fixed to CPU 2. The reference median was 7.403 s (range
+6.430–9.418 s), and the fallback build median was 6.847 s (range
+6.525–7.344 s). The spread between the pilot and the controlled runs
+limits the conclusions to this environment. Cold caches, native Linux,
+and Windows-backed WSL mounts remain unmeasured for this stage.
+
+With network access to `vuln.go.dev`, `govulncheck ./...` completed for
+this stage and reported no vulnerabilities.

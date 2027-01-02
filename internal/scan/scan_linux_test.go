@@ -267,6 +267,7 @@ func TestInterruptedTraversal(t *testing.T) {
 	for _, scenario := range []string{"vanished", "cancel", "mount", "changed", "unverified"} {
 		t.Run(scenario, func(t *testing.T) {
 			path := fixture(t)
+			before := countDescriptors(t)
 			n, err := linuxfs.Root(path)
 			must(t, err)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -292,6 +293,9 @@ func TestInterruptedTraversal(t *testing.T) {
 			}}
 			err = w.visit(ctx, 0, path, n, 0)
 			w.admission.finalize()
+			if after := countDescriptors(t); after > before {
+				t.Fatalf("open descriptors increased from %d to %d", before, after)
+			}
 			a := entries(t, s, path)
 			if scenario == "cancel" {
 				if !errors.Is(err, context.Canceled) || !a["."].Partial || !a["z"].Partial {
@@ -350,15 +354,28 @@ func TestFileRoot(t *testing.T) {
 
 func TestDescriptorsReleased(t *testing.T) {
 	root := fixture(t)
-	count := func() int { f, err := os.ReadDir("/proc/self/fd"); must(t, err); return len(f) }
-	before := count()
+	index := store.New(0)
+	_, err := index.Append(0, root, analysis.Directory, analysis.Sizes{})
+	must(t, err)
+	before := countDescriptors(t)
 	for range 20 {
 		_, err := Run(t.Context(), root, Options{})
 		must(t, err)
+		_, err = Run(t.Context(), root, Options{IndexBudget: index.ReservedBytes()})
+		if !errors.Is(err, store.ErrLimit) {
+			t.Fatalf("got %v, want index limit", err)
+		}
 	}
-	if after := count(); after > before {
+	if after := countDescriptors(t); after > before {
 		t.Fatalf("open descriptors increased from %d to %d", before, after)
 	}
+}
+
+func countDescriptors(t *testing.T) int {
+	t.Helper()
+	descriptors, err := os.ReadDir("/proc/self/fd")
+	must(t, err)
+	return len(descriptors)
 }
 
 func TestUnusualNamesAndSocket(t *testing.T) {

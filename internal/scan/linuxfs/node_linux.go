@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ffrangit/diskanner/internal/analysis"
 	"golang.org/x/sys/unix"
@@ -56,8 +57,8 @@ func Root(path string) (Node, error) {
 }
 
 type Boundary struct {
-	root     Metadata
-	useStatx bool
+	root          Metadata
+	statxFallback atomic.Bool
 }
 
 func NewBoundary(root Metadata) *Boundary { return &Boundary{root: root} }
@@ -65,15 +66,14 @@ func NewBoundary(root Metadata) *Boundary { return &Boundary{root: root} }
 // Child takes one basename obtained from readdir. O_PATH never opens a device
 // for I/O and O_NOFOLLOW pins a final symlink itself.
 func (b *Boundary) Child(parent int, name string) (Node, error) {
-	if !b.useStatx {
+	if !b.statxFallback.Load() {
 		fd, err := unix.Openat2(parent, name, &unix.OpenHow{Flags: pathFlags, Resolve: unix.RESOLVE_NO_XDEV})
 		if err == nil {
 			return observe(fd)
 		}
-		if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.EPERM) {
+		if !b.enableStatxFallback(err) {
 			return Node{}, err
 		}
-		b.useStatx = true
 	}
 	if !b.root.HasMount {
 		return Node{}, ErrMountUnknown
@@ -94,6 +94,16 @@ func (b *Boundary) Child(parent int, name string) (Node, error) {
 		return Node{}, unix.EXDEV
 	}
 	return n, nil
+}
+
+func (b *Boundary) enableStatxFallback(err error) bool {
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.EPERM) {
+		return false
+	}
+	// In-flight openat2 calls still enforce RESOLVE_NO_XDEV. Later calls
+	// use the pinned node's mount ID for the rest of this scan.
+	b.statxFallback.Store(true)
+	return true
 }
 
 func (n Node) Close() { _ = unix.Close(n.fd) }
