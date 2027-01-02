@@ -194,6 +194,75 @@ func TestLimits(t *testing.T) {
 	}
 }
 
+func TestSequentialAdmissionPrefix(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"z", "a", "raw-\xff"} {
+		dir := filepath.Join(root, name)
+		must(t, os.Mkdir(dir, 0700))
+		must(t, os.WriteFile(filepath.Join(dir, "first"), []byte(name), 0600))
+		must(t, os.WriteFile(filepath.Join(dir, "second"), nil, 0600))
+	}
+
+	want := []string{root}
+	readNames := func(path string) []string {
+		dir, err := os.Open(path)
+		must(t, err)
+		names, readErr := dir.Readdirnames(-1)
+		must(t, dir.Close())
+		must(t, readErr)
+		return names
+	}
+	for _, directory := range readNames(root) {
+		path := filepath.Join(root, directory)
+		want = append(want, path)
+		for _, file := range readNames(path) {
+			want = append(want, filepath.Join(path, file))
+		}
+	}
+	if len(want) != 10 {
+		t.Fatalf("unexpected fixture order: %q", want)
+	}
+	check := func(s *Session, count int) {
+		t.Helper()
+		if s.Index.Len() != count || s.Issues != 0 || s.SkippedMounts != 0 {
+			t.Fatalf("got %d entries, %d issues and %d skipped mounts", s.Index.Len(), s.Issues, s.SkippedMounts)
+		}
+		for i, path := range want[:count] {
+			if got := s.Index.Path(store.ID(i + 1)); got != path {
+				t.Fatalf("entry %d: got %q, want %q", i+1, got, path)
+			}
+		}
+	}
+	full, err := Run(t.Context(), root, Options{})
+	must(t, err)
+	check(full, len(want))
+	rootEntry, _ := full.Index.Entry(store.Root)
+	if rootEntry.Partial {
+		t.Fatal("full traversal reported partial coverage")
+	}
+	// All ten records share one slab, and this fixture has no owner reservations.
+	// Remove the name charges past the first file of the first branch.
+	const retained = 3
+	budget := full.Index.ReservedBytes()
+	for _, path := range want[retained:] {
+		budget -= uint64(len(filepath.Base(path)))
+	}
+	partial, err := Run(t.Context(), root, Options{IndexBudget: budget})
+	if !errors.Is(err, store.ErrLimit) {
+		t.Fatalf("got %v, want index limit", err)
+	}
+	check(partial, retained)
+	rootEntry, _ = partial.Index.Entry(store.Root)
+	branch, _ := partial.Index.Entry(store.Root + 1)
+	file, _ := partial.Index.Entry(store.Root + 2)
+	wantTotal := rootEntry.Own
+	wantTotal.Add(branch.Own)
+	wantTotal.Add(file.Own)
+	if !rootEntry.Partial || !branch.Partial || file.Partial || rootEntry.Total != wantTotal {
+		t.Fatalf("unexpected partial coverage or accounting: %+v, %+v, %+v", rootEntry, branch, file)
+	}
+}
+
 func TestInterruptedTraversal(t *testing.T) {
 	for _, scenario := range []string{"vanished", "cancel", "mount", "changed", "unverified"} {
 		t.Run(scenario, func(t *testing.T) {

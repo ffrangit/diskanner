@@ -373,3 +373,54 @@ unchanged scan state was 83.1 ms. Peak process RSS was 96.1–151.8 MiB.
 
 `govulncheck ./...` could not fetch its database because the environment
 could not resolve `vuln.go.dev`. Vulnerability verification remains pending.
+
+## Phase 3 sequential reference
+
+Build the summary command from `8a3f0b9` and the candidate with the same Go
+toolchain. Reuse fixed, unmarked fixtures from `benchmarks/tui/fixtures.py`.
+Run the comparisons serially on the same filesystem. The controller primes
+each binary, alternates their order per pair, and records one Linux process
+RSS high-water mark per scan. It checks the fixture's expected entry count,
+coverage and issue counts, then requires byte-identical stdout and stderr
+and the same exit status on every run. Report independent filesystem
+correctness checks separately from this comparison.
+
+```sh
+work=$(mktemp -d /tmp/diskanner-scan.XXXXXXXX)
+mkdir "$work/base"
+git archive 8a3f0b9 | tar -x -C "$work/base"
+go -C "$work/base" build -buildvcs=false -o "$work/baseline" ./cmd/diskanner
+go build -buildvcs=false -o "$work/candidate" ./cmd/diskanner
+python3 benchmarks/tui/fixtures.py create "$work"
+
+compare() {
+  GOMAXPROCS=1 python3 benchmarks/scan/compare.py \
+    --baseline "$work/baseline" --candidate "$work/candidate" --pairs 10 "$@"
+}
+compare --root "$work/million" --entries 1001001 > "$work/tree.json"
+compare --root "$work/nested/wide" --entries 1000001 > "$work/flat.json"
+compare --root "$work/nested/wide" --entries 697216 \
+  --budget 67108864 --budget-stop > "$work/budget.json"
+```
+
+The budget case uses the 64-bit reference layout. The root pathname also
+contributes to index bytes. Use a short temporary root and check the exact
+expected prefix when comparing on a different fixture or build.
+
+The small sequential reference used `8a3f0b9`, WSL 2 ext4, Linux
+6.18.58.1, an AMD Ryzen 7 7445HS, Go 1.27.5 and `GOMAXPROCS=1`. Each of
+ten Go benchmark samples averaged five scans after fixture setup and
+priming. These warm-cache measurements include finalization.
+
+| Workload | Median ms/scan | Range ms/scan | Median B/op | Allocations/op |
+| --- | ---: | ---: | ---: | ---: |
+| Wide4096 | 26.147 | 24.947–28.977 | 647,868 | 12,595 |
+| Tree64x64 | 26.656 | 24.909–27.686 | 655,232 | 13,242 |
+| Depth96 | 1.626 | 1.417–1.895 | 27,886 | 685 |
+| Links4096 | 23.859 | 22.727–25.742 | 648,102 | 12,600 |
+
+```sh
+GOMAXPROCS=1 go -C "$work/base" test ./internal/scan -run '^$' \
+  -bench '^BenchmarkScan/(Wide4096|Tree64x64|Depth96|Links4096)$' \
+  -benchmem -benchtime=5x -count=10
+```
