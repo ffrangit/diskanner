@@ -890,6 +890,10 @@ neither cold caches nor native Linux, HDDs or Windows-backed mounts.
 
 ## Two-name observation ranges on WSL 2 ext4
 
+This section records the closed experiment. The range implementation
+was reverted in `c5312af`. Use the historical candidate revision
+`0ed744f` to reproduce the comparisons below.
+
 The range implementation reserves the same result slots as the
 single-name pool at `9862012`. A group of up to `2 * workers` names uses
 at most `workers` queued tasks, each holding one or two adjacent names.
@@ -988,16 +992,17 @@ Build both binaries and the TUI with the same Go toolchain and
 
 ```sh
 work=$(mktemp -d)
-mkdir "$work/baseline"
+mkdir "$work/baseline" "$work/range-source"
 git archive 9862012 | tar -x -C "$work/baseline"
+git archive 0ed744f | tar -x -C "$work/range-source"
 export GOMAXPROCS=4
 (
   cd "$work/baseline"
   go build -buildvcs=false -o "$work/base" ./cmd/diskanner
   go build -buildvcs=false -o "$work/base-tui" ./cmd/diskanner-tui
 )
-go build -buildvcs=false -o "$work/range" ./cmd/diskanner
-go build -buildvcs=false -o "$work/range-tui" ./cmd/diskanner-tui
+go -C "$work/range-source" build -buildvcs=false -o "$work/range" ./cmd/diskanner
+go -C "$work/range-source" build -buildvcs=false -o "$work/range-tui" ./cmd/diskanner-tui
 run_pairs() {
   taskset -c 2-5 python3 benchmarks/scan/compare.py \
     --baseline "$1" --candidate "$work/range" --baseline-workers "$2" \
@@ -1054,3 +1059,125 @@ taskset -c 2-5 python3 benchmarks/tui/measure.py --binary "$work/range-tui" \
 
 The measured speedups apply to warm WSL 2 ext4 on this host. Native
 Linux, cold caches, HDDs and Windows-backed mounts remain unmeasured.
+
+## Sequential follow-up after closing the range experiment
+
+The production Go files match `a07c480`. The CLI and the explorer
+both default to one worker. Two alternating pairs each compared the
+restored CLI with the published CLI. Flat compared the restored
+default with one explicit worker on the published build. Tree64x64
+used two workers on both. The complete summaries and exit statuses
+matched byte for byte. The retained trace overlay also confirmed
+3,120 sends and 3,120 completions for 3,120 pooled child observations
+on Tree64x64. The existing exact-index and budget-prefix tests covered
+the cases that the two summary comparisons did not exercise.
+
+### Where the sequential scanner spends time
+
+The existing CPU profile of five warm flat scans attributed 53.5%
+of samples to `openat2`, 18.8% to `statx`, 15.6% to the pinned-node
+`close` path, and 7.2% to `Readdirnames` including 5.7% in
+`getdents64`. `admission.accept` accounted for 0.67% and
+`Index.Finalize` for 0.27%. These are inclusive samples. The profile
+uses the summary index and therefore excludes live-reader contention.
+
+The existing flat trace was supplemented with one warm trace each
+on Tree64x64 and Depth96, all with one worker. Counts include the
+root. The kernel wrapper for opening the root also uses `openat`.
+
+| Fixture | `openat2` | `statx` | `close` | `openat` | `getdents64` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flat, 100,001 entries | 100,000 | 100,001 | 100,002 | 2 | 393 |
+| Tree64x64, 4,161 entries | 4,160 | 4,161 | 4,226 | 66 | 195 |
+| Depth96, 97 entries | 96 | 97 | 194 | 98 | 291 |
+
+The flat workload uses one mount-checked open, one metadata read
+from the pinned descriptor, and one close per child. There is an
+additional readable open and close for each directory, which is a
+separate cost from observing the child. The Go directory reader
+keeps an 8 KiB kernel buffer across calls to `Readdirnames(128)`.
+The 128-name limit controls the returned Go slice and DFS work
+batch. It does not directly change the kernel buffer size.
+
+A separate allocation profile recorded three complete flat scans.
+Over those scans the NUL-terminated name conversion beneath the
+`openat2` wrapper accounted for about 300,000 profiled objects and
+4.58 MiB of cumulative allocation, or 63.6% of objects and 10.3%
+of bytes. It accounted for about 1.1% of the historical CPU
+samples. `Readdirnames` accounted for 27.6% of allocated bytes in
+this allocation profile. Most of that was attributed to the line
+that copies the name to an immutable string and appends it to the
+batch slice. The index allocates its entry slabs as needed and
+accounted for about 62.0% of bytes. That storage holds admitted
+entries and their accounting state.
+
+A second allocation profile used five scans of a prepared
+cross-branch hard-link fixture. It had 17 directories below the
+root, 128 source files and 16 aliases per source, for 2,194 entries.
+The cross-branch `PathLess` call constructs both full paths to decide
+which name owns the inode's contribution. That subtree accounted
+for 61,446 allocation objects and 5.00 MiB, about 77.6% of objects
+and 73.7% of bytes on this intentionally link-heavy fixture. The
+existing same-parent fast path compares basenames directly. The
+data shows name construction cost across branches and does not
+quantify throughput gains or redundant map lookups.
+
+### Candidate experiments
+
+| Candidate | Expected effect and evidence | Risk and scope |
+| --- | --- | --- |
+| Compare hard-link paths across branches without building both strings | High potential allocation savings on cross-branch aliases. Preserve the current same-parent fast path. No benefit for ordinary unlinked leaves. | Moderate. Compare the exact raw byte stream including separators and prefixes. Use the materialized-path comparison as an independent oracle, including non-UTF-8 names and deep paths. Keep the current ownership and budget reservation rules. |
+| Try larger bounded Go name batches while keeping `Readdirnames` | A small experiment, targeting fewer slice growth allocations and Go calls on wide directories. Input-name storage is still required by the index. The kernel buffer stays 8 KiB. | Low for the sequential path. Leave pooled work bounds alone. Measure live memory and depth as well as the wide case, since parent batches survive descent. A custom parser would require a separate test of buffer lifetime, partial reads, zero inodes and raw name bytes. |
+| Reuse a bounded NUL-terminated name buffer at the syscall boundary | About one transient allocation per child is attributable to conversion, with a modest observed CPU share. Keep the underlying open and the same pathname bytes. | Moderate to high if a syscall wrapper changes. Preserve NUL rejection, long-name and architecture handling, argument lifetime, Go's blocking-syscall transitions, flags and errno mapping. Avoid unsafe aliasing of stored names to mutable buffers. |
+| Reuse a readable, mount-checked directory descriptor for enumeration | Could remove one extra `openat` and matching `close` per successfully opened directory. Depth96 has 97 readable directory opens to examine, and the flat fixture has one. | High. A directory-entry type is only a hint. Verify type, identity and mount on the resulting descriptor and preserve the existing pin-based path for unknown type, replacement and unreadable directories. Keep admission and budget checks before enumeration. |
+| Request only the metadata fields used by accounting | A narrower `statx` mask could avoid provider-specific work. The warm ext4 trace gives no evidence of a gain and the syscall count would remain the same. | Low implementation complexity with a strict correctness gate. Retain identity, link count, sizes, blocks and mount ID where required, keep checking `stx_mask`, and preserve fallback and missing-field behavior. |
+
+The first focused candidate with direct evidence of avoidable work
+is the cross-branch hard-link comparison. Bounded read batches
+offer a separate low-risk experiment for ordinary flat scans.
+Directory descriptor reuse is worth measuring on a directory-heavy
+fixture as its own change. For leaf observations retain
+`RESOLVE_NO_XDEV` (including same-device bind mounts), the pinned
+descriptor and checked metadata. Closing the pin is required.
+The syscall time share alone provides no evidence for removing
+those operations. See the Linux documentation for [openat2
+resolution](https://man7.org/linux/man-pages/man2/openat2.2.html),
+[statx masks](https://man7.org/linux/man-pages/man2/statx.2.html)
+and [directory records](https://man7.org/linux/man-pages/man2/getdents.2.html).
+
+### Reproduction and acceptance
+
+The new profiles used the prepared-scan test and Go diagnostics
+above. Use the same Go toolchain, warm WSL 2 ext4 fixtures,
+CPUs 2–5, `GOMAXPROCS=4`, and `DISKANNER_SCAN_WORKERS=1`. For
+the allocation profiles replace the CPU-profile flag with
+`-test.memprofile=FILE -test.memprofilerate=1`. Use three repetitions
+for Flat and five for the cross-branch fixture. The latter has
+`source/f000000` through `source/f000127` containing one byte each.
+Create directories `d00` through `d15` and hard-link each source
+file into each directory with its original basename. Use the test's
+expected-entry parameter for each scan. Inspect both `alloc_objects`
+and `alloc_space` with `go tool pprof -focus='internal/scan\.Run'`.
+These are cumulative allocation profiles. For syscall counts, trace
+the prepared Tree64x64 and Depth96 once each after priming.
+
+For an approved prototype, require exact logical and allocated sizes,
+mount and error handling, DFS IDs, hard-link ownership and the
+budget-limited prefix. Exercise independent GNU `du` checks, raw
+path bytes, directory replacement, symlinks, permission errors,
+same-device mounts and the mount fallback, unavailable metadata,
+cancellation and low descriptor limits. Keep the same logical
+index budget and verify peak RSS and descriptors separately from
+cumulative allocations. Keep the existing verified PTY p95 under
+100 ms while scanning and after completion.
+
+Use at least ten alternating pairs on the intended fixture and on
+secondary fixtures such as Flat, Tree64x64 or Depth96. Start with a
+target of at least 50% less cumulative allocation in the
+cross-branch comparison stack. Require paired throughput evidence
+with a 95% interval supporting the claimed speedup, and no
+regression above 3% in secondary loads. If a result affects memory
+without a throughput gain, report both outcomes. These profiles
+and traces are attribution runs. Native Linux measurements are
+pending, and the WSL 2 results do not justify further concurrent
+architecture changes.
