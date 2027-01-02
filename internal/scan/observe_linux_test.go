@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,6 +81,48 @@ func TestParallelAdmissionMatchesSequential(t *testing.T) {
 	}
 }
 
+func TestObservationRangeLayout(t *testing.T) {
+	names := []string{"a", "b", "c", "d", "e", "f", "g"}
+	for _, tc := range []struct {
+		name        string
+		names, free int
+		want        [][2]string
+	}{
+		{"few names", 2, 6, [][2]string{{"a"}, {"b"}}},
+		{"uneven group", 5, 6, [][2]string{{"a", "b"}, {"c", "d"}, {"e"}}},
+		{"ancestor slots in use", 7, 4, [][2]string{{"a", "b"}, {"c"}, {"d"}}},
+		{"full group", 7, 6, [][2]string{{"a", "b"}, {"c", "d"}, {"e", "f"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &observationPool{tasks: make(chan observationTask, 3), slots: make([]observation, 6)}
+			for i := range tc.free {
+				pool.free = append(pool.free, &pool.slots[i])
+			}
+			var ranges [][2]string
+			pool.workers.Go(func() {
+				for task := range pool.tasks {
+					ranges = append(ranges, task.names)
+					pool.group.Done()
+				}
+			})
+			results := pool.observe(0, names[:tc.names], nil)
+			pool.close()
+			if !slices.Equal(ranges, tc.want) {
+				t.Fatalf("ranges = %v, want %v", ranges, tc.want)
+			}
+			count := min(tc.names, tc.free)
+			if len(results) != count || len(pool.free) != tc.free-count {
+				t.Fatalf("reserved %d slots and left %d free", len(results), len(pool.free))
+			}
+			for i, result := range results {
+				if result != &pool.slots[tc.free-count+i] {
+					t.Fatalf("result slot %d is out of order", i)
+				}
+			}
+		})
+	}
+}
+
 func TestOutOfOrderObservationPreservesDepthFirstAdmission(t *testing.T) {
 	root := t.TempDir()
 	for i := range 7 {
@@ -96,19 +139,19 @@ func TestOutOfOrderObservationPreservesDepthFirstAdmission(t *testing.T) {
 	must(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	second := make(chan struct{})
+	laterRange := make(chan struct{})
 	open := linuxfs.NewBoundary(n.Metadata).Child
 	observe := func(fd int, name string) (linuxfs.Node, error) {
 		if name == names[0] {
 			select {
-			case <-second:
+			case <-laterRange:
 			case <-ctx.Done():
 				return linuxfs.Node{}, ctx.Err()
 			}
 		}
 		node, err := open(fd, name)
-		if name == names[1] {
-			close(second)
+		if name == names[3] {
+			close(laterRange)
 		}
 		return node, err
 	}
@@ -125,7 +168,8 @@ func TestSaturatedObservationPoolCancelsAndReleasesDescriptors(t *testing.T) {
 	for i := range 16 {
 		must(t, os.WriteFile(filepath.Join(root, fmt.Sprintf("f%02d", i)), nil, 0600))
 	}
-	first := enumerationNames(t, root)[0]
+	// Pause the last name of the first range so all slots can fill.
+	blocked := enumerationNames(t, root)[1]
 	before := countDescriptors(t)
 	n, err := linuxfs.Root(root)
 	must(t, err)
@@ -139,7 +183,7 @@ func TestSaturatedObservationPoolCancelsAndReleasesDescriptors(t *testing.T) {
 	observe := func(fd int, name string) (linuxfs.Node, error) {
 		node, err := open(fd, name)
 		started <- name
-		if name == first {
+		if name == blocked {
 			<-resume
 			_, checkErr := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
 			borrowed <- checkErr
@@ -198,6 +242,104 @@ func TestSaturatedObservationPoolCancelsAndReleasesDescriptors(t *testing.T) {
 	entry, _ := live.session.Index.Entry(store.Root)
 	if !entry.Partial || live.session.Index.Len() != 1 || countDescriptors(t) > before {
 		t.Fatal("cancelled scan lost partial coverage, published speculative entries, or leaked descriptors")
+	}
+}
+
+func TestObservationRangeChecksCancellationBetweenNames(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b", "c", "d"} {
+		must(t, os.WriteFile(filepath.Join(root, name), nil, 0600))
+	}
+	node, err := linuxfs.Root(root)
+	must(t, err)
+	defer node.Close()
+	dir, err := node.Directory()
+	must(t, err)
+	defer dir.Close()
+	before := countDescriptors(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var secondOpened atomic.Bool
+	open := linuxfs.NewBoundary(node.Metadata).Child
+	pool := newObservationPool(ctx, 2, func(fd int, name string) (linuxfs.Node, error) {
+		if name == "b" {
+			secondOpened.Store(true)
+		}
+		observed, err := open(fd, name)
+		if name == "a" {
+			cancel()
+		}
+		return observed, err
+	})
+	results := pool.observe(int(dir.Fd()), []string{"a", "b", "c", "d"}, nil)
+	pool.close()
+	firstOpen, secondErr := results[0].open, results[1].err
+	for _, result := range results {
+		pool.release(result)
+	}
+	if !firstOpen || secondOpened.Load() || !errors.Is(secondErr, context.Canceled) {
+		t.Fatalf("first open = %v, second opened = %v, second error = %v", firstOpen, secondOpened.Load(), secondErr)
+	}
+	if len(pool.free) != len(pool.slots) || countDescriptors(t) > before {
+		t.Fatal("cancelled range leaked slots or descriptors")
+	}
+}
+
+func TestObservationRangeKeepsPerNameFailures(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b", "c", "d"} {
+		dir := filepath.Join(root, name)
+		must(t, os.Mkdir(dir, 0700))
+		must(t, os.WriteFile(filepath.Join(dir, "leaf"), nil, 0600))
+	}
+	names := enumerationNames(t, root)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantMounts int
+		peerOpens  int32
+	}{
+		{"mount skip", unix.EXDEV, 1, 1},
+		{"descriptor replay", unix.EMFILE, 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := countDescriptors(t)
+			run := func(parallel bool) (*Session, int32) {
+				node, err := linuxfs.Root(root)
+				must(t, err)
+				session := &Session{Index: store.New(0)}
+				open := linuxfs.NewBoundary(node.Metadata).Child
+				var failed atomic.Bool
+				var peerOpens atomic.Int32
+				observe := func(fd int, name string) (linuxfs.Node, error) {
+					if name == names[1] {
+						peerOpens.Add(1)
+					}
+					if name == names[0] && (tc.err == unix.EXDEV || parallel && failed.CompareAndSwap(false, true)) {
+						return linuxfs.Node{}, tc.err
+					}
+					return open(fd, name)
+				}
+				w := walk{admission: newAdmission(session, nil), openChild: observe}
+				if parallel {
+					w.pool = newObservationPool(ctx, 2, observe)
+					defer w.pool.close()
+				}
+				must(t, w.visit(ctx, 0, root, node, 0))
+				w.admission.finalize()
+				if tc.err == unix.EMFILE && parallel && (!failed.Load() || !w.pool.disabled) {
+					t.Fatal("descriptor pressure did not trigger sequential replay")
+				}
+				return session, peerOpens.Load()
+			}
+			want, _ := run(false)
+			got, peerOpens := run(true)
+			assertSameScan(t, want, got)
+			if got.SkippedMounts != tc.wantMounts || peerOpens != tc.peerOpens || countDescriptors(t) > before {
+				t.Fatalf("got %d skipped mounts and %d opens of the paired name", got.SkippedMounts, peerOpens)
+			}
+		})
 	}
 }
 
