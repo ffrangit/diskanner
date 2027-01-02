@@ -273,7 +273,7 @@ func TestInterruptedTraversal(t *testing.T) {
 			defer cancel()
 			s := &Session{Index: store.New(0)}
 			b := linuxfs.NewBoundary(n.Metadata)
-			w := walk{Session: s, owners: make(analysis.Owners), openChild: func(fd int, name string) (linuxfs.Node, error) {
+			w := walk{admission: newAdmission(s, nil), openChild: func(fd int, name string) (linuxfs.Node, error) {
 				if name == "z" {
 					switch scenario {
 					case "vanished":
@@ -291,7 +291,7 @@ func TestInterruptedTraversal(t *testing.T) {
 				return b.Child(fd, name)
 			}}
 			err = w.visit(ctx, 0, path, n, 0)
-			s.Index.Finalize()
+			w.admission.finalize()
 			a := entries(t, s, path)
 			if scenario == "cancel" {
 				if !errors.Is(err, context.Canceled) || !a["."].Partial || !a["z"].Partial {

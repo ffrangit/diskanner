@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ffrangit/diskanner/internal/analysis"
 	"github.com/ffrangit/diskanner/internal/scan/linuxfs"
 	"github.com/ffrangit/diskanner/internal/store"
 )
@@ -34,7 +33,7 @@ func TestLivePublishesBeforeTraversalCompletes(t *testing.T) {
 	go func() {
 		var opened int
 		w := walk{
-			Session: live.session, live: live, owners: make(analysis.Owners),
+			admission: newAdmission(live.session, live),
 			openChild: func(parent int, name string) (linuxfs.Node, error) {
 				opened++
 				if opened == 2 {
@@ -45,9 +44,7 @@ func TestLivePublishesBeforeTraversalCompletes(t *testing.T) {
 			},
 		}
 		err := w.visit(ctx, 0, root, n, 0)
-		live.begin()
-		live.session.Index.Finalize()
-		live.end()
+		w.admission.finalize()
 		done <- err
 	}()
 	select {
